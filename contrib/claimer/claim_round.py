@@ -83,6 +83,9 @@ CLAIM_EGRESS = os.environ.get("ZC_CLAIM_EGRESS", "proxy")
 CLAIM_TZ = os.environ.get("ZC_CLAIM_TZ", "Asia/Shanghai")
 # 失败缓存有效期：命中 1001–1005 / 3012 后多久内不再重试（避免每小时重复解验证码）
 RETRY_SKIP_HOURS = float(os.environ.get("ZC_RETRY_SKIP_HOURS", "6"))
+# 离窗口关闭不到这么多小时就一律短退避（见 retry_until）：6 小时长退避适合
+# 「错过还能等下一期」的 BUILD 系，窗口快关了就得贴着抢。
+SHORT_WINDOW_HOURS = float(os.environ.get("ZC_SHORT_WINDOW_HOURS", "12"))
 AUTO_MANAGE = os.environ.get("ZC_AUTO_MANAGE", os.environ.get("ZC_AUTO_ENABLE", "1")) == "1"
 EMPTY_ROUNDS = max(1, int(os.environ.get("ZC_EMPTY_ROUNDS", "2")))
 # 领到套餐后自动启用该账号：不管当初是谁禁用的（脚本/迁移/手动），
@@ -96,12 +99,14 @@ DRY = "--dry-run" in sys.argv
 # --now: 完整领取轮但跳过领取时段限制——新批次开闸不等人，19-21 点外也领。
 # --seed: 把当前见到的 planId 记进 seen_plans.json 且不发告警（部署时打底）。
 #
-# 三类套餐要区分清楚：
-#   Start Plan(8M，新号每日额度连续 5 日) —— 就是要解决的那个；
-#   GLOBAL BUILD(300M，工作日晚) / WEEKEND BUILD(500M，周末) —— 一直能领。
-# Start Plan 批次的领取窗口只有几个小时，3012 不能按默认 6 小时缓存退避
-# （1118/1119 两期就是被 6 小时缓存挡死在窗口里的）：改 20 分钟；1004
-# （上游原话 "not eligible ... yet"，资格会随账号成熟满足）改 1 小时。
+# 三类套餐要区分清楚（额度每期都会变，别在代码里写死——2026-12-04 那期
+# 「ZCODE WEEKEND BUILD」实际发的是 GLM-5.4 100M，不是历史周末批次的 500M）：
+#   Start Plan —— 新号起始批次，领取窗口只有几个小时，就是要解决的那个；
+#   GLOBAL BUILD(工作日晚) / WEEKEND BUILD(周末) —— 一直能领。
+# 真实权益（模型/额度/到账时间/窗口）由活动快照取，见 plan_content/fresh_alert。
+# 退避按快照里的真实 endsAt 判：窗口快关了就短退避（3012→20 分钟、1004→1 小时，
+# 1118/1119 两期就是被 6 小时挡在窗口里的），窗口还长的 BUILD 系才用 6 小时
+# 长退避，免得对它高频重试浪费验证码。见 hours_left / retry_until。
 SCAN = "--scan" in sys.argv
 NOW = "--now" in sys.argv
 SEED = "--seed" in sys.argv
@@ -136,25 +141,161 @@ def plan_class(plan_id, name=""):
     return "OTHER"
 
 
+# 只标「批次类型」，不写死额度：写死的数字和真实权益对不上，会把运维带偏
+# （2026-12-04 的 WEEKEND BUILD 是 GLM-5.4 100M，不是 500M）。
 CLASS_LABEL = {
-    "START_PLAN": "Start Plan(8M新号5日)",
-    "GLOBAL_BUILD": "GLOBAL BUILD(300M工作日晚)",
-    "WEEKEND_BUILD": "WEEKEND BUILD(500M周末)",
+    "START_PLAN": "Start Plan(新号短窗口)",
+    "GLOBAL_BUILD": "GLOBAL BUILD(工作日晚)",
+    "WEEKEND_BUILD": "WEEKEND BUILD(周末)",
     "OTHER": "未知批次",
 }
 
 
-def retry_until(cls, code, upstream_next, now):
-    """失败缓存到期时间。1005 的名额恢复时间永远听上游的；其余按类别退避。
-    默认给短退避（3012→20 分钟、1004→1 小时）：没领过的批次类型赌不起窗口，
-    1118/1119 就是长退避错过整期的。只有明确认定的 BUILD 系（每日/每周末
-    重复开、窗口长）才用默认 6 小时长退避，避免对它高频重试浪费验证码。
+PERIOD_LABEL = {"one_time": "一次性", "daily": "每日", "weekly": "每周", "monthly": "每月"}
+
+
+def _trim(v, digits):
+    text = ("%." + str(digits) + "f") % v
+    return text.rstrip("0").rstrip(".") or "0"
+
+
+def fmt_amount(value):
+    """额度按面板同一套单位缩写（100000000 → 100M），别让推送和面板对不上。"""
+    try:
+        v = float(value or 0)
+    except (TypeError, ValueError):
+        return "0"
+    if v < 1000:
+        return "%d" % int(v)
+    if v < 1e6:
+        return _trim(v / 1e3, 2 if v < 1e4 else 1) + "K"
+    if v < 1e9:
+        return _trim(v / 1e6, 2 if v < 1e7 else 1) + "M"
+    return _trim(v / 1e9, 2) + "B"
+
+
+def local_dt(ts):
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.fromtimestamp(int(ts), ZoneInfo(CLAIM_TZ))
+    except Exception:
+        return datetime.datetime.fromtimestamp(int(ts))
+
+
+def hhmm(ts):
+    return local_dt(ts).strftime("%Y-%m-%d %H:%M") if ts else ""
+
+
+def plan_content(plan):
+    """把活动快照里的 plan 翻成一句人话：模型 + 额度 +（什么时候到账）。
+
+    plan 是 /api/accounts/{id}/activities 的 plans[] 原始对象（网关已经把
+    entitlements 归一成 model/amount/unit/period/effectiveAt）。上游没下发权益
+    时退回 description，再没有就留空——宁可说「没下发明细」，也不猜一个数字。
+    """
+    parts = []
+    effective = 0
+    for item in plan.get("entitlements") or []:
+        if not isinstance(item, dict):
+            continue
+        model = (item.get("model") or item.get("entitlementId") or "").strip() or "权益"
+        period = (item.get("period") or "").strip()
+        text = model + " " + fmt_amount(item.get("amount"))
+        unit = (item.get("unit") or "").strip()
+        if unit:
+            text += " " + unit
+        if period:
+            text += "（" + PERIOD_LABEL.get(period, period) + "）"
+        parts.append(text)
+        if not effective and item.get("effectiveAt"):
+            effective = int(item["effectiveAt"])
+    if not effective and plan.get("effectiveAt"):
+        effective = int(plan["effectiveAt"])
+    text = " + ".join(parts) or (plan.get("description") or "").strip()
+    if effective:
+        verb = "到账" if effective > time.time() else "已生效"
+        text = (text + " · " if text else "") + hhmm(effective) + " " + verb
+    return text
+
+
+def plan_window(plan):
+    """活动本身的领取窗口（startsAt → endsAt），上游没给就省略。"""
+    starts, ends = plan.get("startsAt") or 0, plan.get("endsAt") or 0
+    if starts and ends:
+        return "窗口 %s → %s" % (hhmm(starts), hhmm(ends))
+    if starts:
+        return "开始 %s" % hhmm(starts)
+    if ends:
+        return "截止 %s" % hhmm(ends)
+    return ""
+
+
+def urgent_tip(classes):
+    """末行按实际批次类型说人话，不再无条件写「Start Plan 批次窗口短」。"""
+    if "START_PLAN" in classes:
+        return "将立即触发全池抢领（Start Plan 批次窗口短）"
+    if classes & {"GLOBAL_BUILD", "WEEKEND_BUILD"}:
+        return "将立即触发全池抢领（BUILD 批次窗口较长，这轮失败的还能补）"
+    return "将立即触发全池抢领"
+
+
+def fresh_alert(fresh, seen, stats, total):
+    """新批次文案：批次标题 + 真实权益 + 窗口/可领号数，返回 (日志行, TG 文案)。"""
+    blocks, log_parts, classes = [], [], set()
+    for plan_id in fresh:
+        info = seen.get(plan_id) or {}
+        cls = info.get("cls")
+        classes.add(cls)
+        name = (info.get("name") or "").strip()
+        head = "🆕 " + plan_id + (" · " + name if name else "") + \
+               " [" + CLASS_LABEL.get(cls, "未知批次") + "]"
+        content = (info.get("content") or "").strip() or "权益：上游未下发明细"
+        counts = stats.get(plan_id) or {}
+        meta = []
+        if info.get("window"):
+            meta.append(info["window"])
+        meta.append("可领 %d/%d 个号" % (counts.get("claimable", 0), total))
+        if counts.get("claimed"):
+            meta.append("已领 %d" % counts["claimed"])
+        blocks.append(head + "\n   " + content + "\n   " + " · ".join(meta))
+        log_parts.append("%s [%s] %s %s" % (plan_id, CLASS_LABEL.get(cls, "未知批次"),
+                                            name, content))
+    alert = "zcode 新活动批次:\n" + "\n".join(blocks) + "\n" + urgent_tip(classes)
+    return " | ".join(log_parts), alert
+
+
+def hours_left(plan, now=None):
+    """离这个批次的领取窗口关闭还有几小时（上游没给 endsAt 就返回 None）。"""
+    ends = (plan or {}).get("endsAt") or 0
+    if not ends:
+        return None
+    return (int(ends) - (time.time() if now is None else now)) / 3600.0
+
+
+def retry_until(cls, code, upstream_next, now, plan=None):
+    """失败缓存到期时间（同一个 (账号, 套餐) 在此之前不再试）。
+
+    优先级：
+      1. 上游给了名额恢复时间（1005 常带 next_at）——永远听上游的；
+      2. 窗口已经关了——长退避，等下一期，别拿验证码去撞死活动；
+      3. 窗口快关了（< ZC_SHORT_WINDOW_HOURS，默认 12）——短退避
+         （3012→20 分钟、1004→1 小时），1118/1119 就是被 6 小时挡在窗口里的；
+      4. 其余按批次类型：BUILD 系（按日/按周重复开）用默认 6 小时，其它用短退避。
+
+    判定用活动快照里的真实 endsAt，不靠 planId 命名猜——上游从 2026-11 起把
+    新批次统一改名成 zcode-v3-start-plan-<MMDD>（连 -gb-/-wk- 段都没了），
+    命名不可靠；实测 2026-12-04 那期 endsAt 是 12-07 09:00（3 天窗口）。
     """
     if upstream_next:
         return int(upstream_next)
+    short = {3012: 20 * 60, 1004: 60 * 60}
+    left = hours_left(plan, now)
+    if left is not None and left <= 0:
+        return int(now + RETRY_SKIP_HOURS * 3600)
+    if left is not None and left <= SHORT_WINDOW_HOURS:
+        return int(now + short.get(code, 20 * 60))
     if cls in ("GLOBAL_BUILD", "WEEKEND_BUILD"):
         return int(now + RETRY_SKIP_HOURS * 3600)
-    short = {3012: 20 * 60, 1004: 60 * 60}
     return int(now + short.get(code, RETRY_SKIP_HOURS * 3600))
 
 
@@ -591,6 +732,7 @@ def main():
 
     seen = load_seen()
     fresh = {}
+    stats = {}  # planId → 本轮见到它的号数/可领/已领，告警里报真实覆盖面
     todo, skipped = [], 0
     for a in accounts:
         aid, label = a.get("id"), a.get("label") or a.get("id")
@@ -608,12 +750,23 @@ def main():
             plan_id = p.get("planId")
             if not plan_id:
                 continue
-            if plan_id not in seen:
-                seen[plan_id] = {"cls": plan_class(plan_id, p.get("name") or ""),
-                                 "name": p.get("name") or "", "first": int(time.time())}
-                fresh[plan_id] = fresh.get(plan_id, 0) + 1
+            info = seen.get(plan_id)
+            if not info:
+                info = {"cls": plan_class(plan_id, p.get("name") or ""),
+                        "name": p.get("name") or "",
+                        "content": plan_content(p),
+                        "window": plan_window(p),
+                        "first": int(time.time())}
+                seen[plan_id] = info
+                fresh[plan_id] = 0
+            if plan_id in fresh:
+                fresh[plan_id] += 1
+            ps = stats.setdefault(plan_id, {"claimable": 0, "claimed": 0})
             if p.get("claimed"):
+                ps["claimed"] += 1
                 continue
+            if p.get("claimable"):
+                ps["claimable"] += 1
             if REQUIRE_CLAIMABLE and not p.get("claimable"):
                 continue
             prev = attempts.get(f"{aid}|{plan_id}")
@@ -623,18 +776,17 @@ def main():
                 if now < deadline:
                     skipped += 1
                     continue
+            # 把 plan 原始对象一起带进待领清单：退避要按它的真实 endsAt 算
             todo.append((aid, label, plan_id, p.get("name"),
-                         cap.get("sceneId"), cap.get("region"), cap.get("prefix")))
+                         cap.get("sceneId"), cap.get("region"), cap.get("prefix"), p))
 
 
     if fresh:
         save_seen(seen)
-        lines = [f"🆕 {pid} [{CLASS_LABEL.get(seen[pid]['cls'], '?')}]"
-                 f" {(seen[pid].get('name') or '')[:30]}" for pid in fresh]
-        say("  新批次: " + " | ".join(lines))
+        log_line, alert = fresh_alert(fresh, seen, stats, len(accounts))
+        say("  新批次: " + log_line)
         if not SEED:
-            tg_send("zcode 新活动批次:\n" + "\n".join(lines) +
-                    "\n将立即触发全池抢领（Start Plan 批次窗口短）")
+            tg_send(alert)
     if SCAN:
         if fresh and not SEED:
             say("  scan: 发现新批次 → 退出码 2，触发抢领轮")
@@ -657,7 +809,7 @@ def main():
         return 0
 
     claimed = failed = streak_3012 = 0
-    for i, (aid, label, plan_id, name, scene, region, prefix) in enumerate(todo):
+    for i, (aid, label, plan_id, name, scene, region, prefix, plan) in enumerate(todo):
         if MAX_SOLVES > 0 and i >= MAX_SOLVES:
             say(f"  已达单轮上限 {MAX_SOLVES} 次求解，剩余留到下一轮")
             break
@@ -748,7 +900,7 @@ def main():
             attempts[f"{aid}|{plan_id}"] = {
                 "code": code, "ts": now, "msg": str(res.get("message"))[:80],
                 "until": retry_until(plan_class(plan_id, name), code,
-                                     res.get("nextAt"), now),
+                                     res.get("nextAt"), now, plan),
             }
             say(f"    ❌ 领取失败 HTTP {st} code={code} msg={res.get('message')!r}")
             streak_3012 = streak_3012 + 1 if code == 3012 else 0
