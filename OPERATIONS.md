@@ -646,6 +646,14 @@ TLS）→ CONNECT → 对目标再做一次 TLS → 发 `GET /api/v1/client/conf
     当前 4.0.0 仍被接受（实测 2/2 = 200，GLM-5.4），**不提前切**——按 3.19.1 的
     教训，提前抬版本号可能落到别的权益桶。
 
+    **2026-12-09 记录：ZCode 4.x 的官方组装结构（已核实，尚未跟随）**
+    首轮是一条 meta user 消息，内部单个 `<system-reminder>`，段落 `\n\n` 连接：
+    环境 → Desktop 文本 → powered-by（provider/model）→ 当天日期；
+    而 system 三块只含 cliPrefix / identity / 动态段，**不含** Desktop、环境、
+    powered-by。我们目前把后三者放在 system 里，生产已连续 3 天零空包零 3012、
+    200 有内容 → **不因此改形态**。若哪天 4.x 要求逼过来（空包复现），按上述
+    结构实现成 opt-in 形态并做单号对照，再切。
+
 ## 出口 IP 与风控
 
 上游的 `3012 账号或者网络环境存在异常` 是按**出口 IP** 判的：同一个 IP 连续领取多个账号，
