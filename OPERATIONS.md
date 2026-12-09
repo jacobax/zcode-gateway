@@ -654,6 +654,15 @@ TLS）→ CONNECT → 对目标再做一次 TLS → 发 `GET /api/v1/client/conf
     200 有内容 → **不因此改形态**。若哪天 4.x 要求逼过来（空包复现），按上述
     结构实现成 opt-in 形态并做单号对照，再切。
 
+    **2026-12-09 已升级到 4.1.2（生产）**：同一账号交替对照 4 轮（4.0.0→4.1.2→
+    4.0.0→4.1.2，每轮 2 次请求）**8/8 全部 200 且有内容**，无 1005、无空包；
+    切完后三端点复验：`/v1/messages`（GLM-5.4，out=16）、`/v1/chat/completions`
+    （content=pong）、流式（200 / 1465 字节 / 含 message_stop）全部正常。
+    生效方式：drop-in `shape317.conf` 增 `Environment=ZCODE_APP_VERSION=4.1.2`。
+    回滚：删该行 → 3.17.2/4.0.0 默认（`/opt/zcode-gateway-backups/dropin-20261209-135719`）。
+    注：池子里 5 个号是 **Start Plan 过期**（不可用），所以可用/总数 = 40/45 正常；
+    这部分号的额度刷新报 `unexpected end of JSON input` 属预期，不是版本问题。
+
 ## 出口 IP 与风控
 
 上游的 `3012 账号或者网络环境存在异常` 是按**出口 IP** 判的：同一个 IP 连续领取多个账号，
