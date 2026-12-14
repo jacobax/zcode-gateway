@@ -237,3 +237,56 @@ func TestTryBalanceErrorBranches(t *testing.T) {
 		})
 	}
 }
+
+type versionedQuotaDoer struct {
+	versions []string
+}
+
+func (d *versionedQuotaDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
+	version := req.URL.Query().Get("app_version")
+	d.versions = append(d.versions, version)
+	if strings.Contains(req.URL.Path, "/billing/balance") {
+		if version == "4.2.0" {
+			return fakeJSON(200, `{"code":0,"data":{
+			 "plans":[{"plan_id":"zcode-v3-start-plan-0817","name":"ZCode Start Plan","status":"active","priority":90,
+			  "entitlements":[{"entitlement_id":"e1","show_name":"GLM-5.4","grant_units":3000000}]}],
+			 "balances":[{"entitlement_id":"e1","show_name":"GLM-5.4","total_units":3000000,
+			  "remaining_units":3000000,"plan_id":"zcode-v3-start-plan-0817"}]}}`), nil
+		}
+		return fakeJSON(200, `{"code":0,"data":{"plans":[],"balances":[]}}`), nil
+	}
+	return fakeJSON(200, `{"code":0}`), nil
+}
+
+// 2026-12-14：balance 用模型版本（4.1.2）读不到新号 Start Plan，但用动态
+// 最新版（4.2.0）读一次就会创建 plan；创建后模型版本也能看到。tryBalanceWith
+// 必须在「合法的空结果」上自动做这一次 provisioning，且只做一次。
+func TestTryBalanceProvisionsWithClaimVersion(t *testing.T) {
+	t.Setenv("ZCODE_QUOTA_PROVISION", "1")
+	t.Setenv("ZCODE_QUOTA_MIN_VERSION", "4.2.0")
+	server, store := newQuotaTestServer(t)
+
+	oldNext := claimVersionNextAt.Load()
+	oldVal := claimAppVersion()
+	oldSource, _ := claimVersionSource.Load().(string)
+	claimVersionNextAt.Store(1 << 62) // 禁止 ensureClaimVersion 联网
+	claimVersionValue.Store("4.2.0")
+	claimVersionSource.Store("releases")
+	defer func() {
+		claimVersionNextAt.Store(oldNext)
+		claimVersionValue.Store(oldVal)
+		claimVersionSource.Store(oldSource)
+	}()
+
+	doer := &versionedQuotaDoer{}
+	resp, err := server.tryBalanceWith(context.Background(), doer, store.GetAccount("acc1"), nil)
+	if err != nil {
+		t.Fatalf("tryBalanceWith: %v", err)
+	}
+	if len(resp.Data.Plans) != 1 || resp.Data.Plans[0].PlanID != "zcode-v3-start-plan-0817" {
+		t.Fatalf("provisioning result not used: %#v", resp.Data)
+	}
+	if len(doer.versions) != 2 || doer.versions[0] != appVersion || doer.versions[1] != "4.2.0" {
+		t.Fatalf("expected one primary + one provisioning call, got %v", doer.versions)
+	}
+}

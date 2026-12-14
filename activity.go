@@ -451,6 +451,11 @@ func (s *Server) claimActivity(ctx context.Context, acc *Account, planID, captch
 		if res.Plan != nil && res.Plan.Name != "" {
 			name = res.Plan.Name
 		}
+		if res.OK {
+			recordClaimVersionSuccess(acc.ID)
+		} else {
+			recordClaimVersionFailure(res.Code)
+		}
 	}
 	if err != nil && msg == "" {
 		msg = err.Error()

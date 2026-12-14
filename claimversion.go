@@ -18,11 +18,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,8 +34,9 @@ import (
 )
 
 const (
-	// claimVersionFloor 是内置的活动客户端版本下限。上游门槛只会越来越高，
-	// 这个值的作用是「联网失败时别退回到会被判 1004 的版本」。
+	// claimVersionFloor 是内置的活动客户端版本硬下限。上游门槛只会越来越高，
+	// 这个值的作用是「联网失败、且没有可用的 last-known-good 时，别退回到会被
+	// 判 1004 的版本」。它只随发版更新，不在运行时改写。
 	claimVersionFloor = "3.17.1"
 
 	claimVersionURL     = "https://zcode.z.ai/releases"
@@ -41,7 +44,40 @@ const (
 	claimVersionRetry   = time.Hour
 	claimVersionTimeout = 25 * time.Second
 	claimVersionMaxBody = 8 << 20
+
+	// last-known-good（LKG）：动态版本被实际领取成功验证后持久化，供
+	// /releases 拉取失败时兜底。提升条件刻意保守：至少 3 个不同账号成功、
+	// 当前候选版本已使用 6 小时以上、没有 3001 失败连击。
+	claimVersionLKGMinAge       = 6 * time.Hour
+	claimVersionLKGMaxAge       = 30 * 24 * time.Hour
+	claimVersionBadCooldown     = 6 * time.Hour
+	claimVersionLKGPromoteOK    = 3
+	claimVersionLKGMaxAccounts  = 32
+	claimVersionLKGMaxMajorBump = 1 // 3.x floor 允许 4.x 自动提升，5.x 必须人工
 )
+
+// claimVersionEvidence 是「当前候选版本被验证」的证据。按账号去重，避免
+// 同一个号连续成功 3 次就提升。
+type claimVersionEvidence struct {
+	Successes int      `json:"successes,omitempty"`
+	Accounts  []string `json:"accounts,omitempty"`
+	FirstAt   int64    `json:"firstAt,omitempty"`
+	LastAt    int64    `json:"lastAt,omitempty"`
+}
+
+// claimVersionState 是持久化的版本状态，落在 data/claimversion.json。
+// 和 claimVersionValue（当前生效版本）分开：当前版本可能来自 /releases、
+// 显式 env、LKG 或 floor；LKG 只在被验证后更新。
+type claimVersionState struct {
+	LastKnownGood string               `json:"lastKnownGood,omitempty"`
+	Previous      string               `json:"previous,omitempty"`
+	UpdatedAt     int64                `json:"updatedAt,omitempty"`
+	BadVersion    string               `json:"badVersion,omitempty"`
+	BadUntil      int64                `json:"badUntil,omitempty"`
+	Candidate     string               `json:"candidate,omitempty"`
+	Evidence      claimVersionEvidence `json:"evidence,omitempty"`
+	FailureStreak int                  `json:"failureStreak,omitempty"`
+}
 
 var (
 	claimVersionOverride = strings.TrimSpace(os.Getenv("ZCODE_CLAIM_APP_VERSION"))
@@ -49,9 +85,13 @@ var (
 	claimVersionNextAt   atomic.Int64 // unix 秒；到点才允许再拉
 	claimVersionLastErr  atomic.Value // string
 	claimVersionFetched  atomic.Int64 // unix 秒；最近一次成功解析的时间
+	claimVersionSource   atomic.Value // string: floor/env/lkg/releases
 
 	claimVersionMu         sync.Mutex
 	claimVersionRefreshing bool
+
+	claimVersionStateMu sync.Mutex
+	claimVersionLKG     claimVersionState
 )
 
 // releaseVersionPatterns 从 /releases 页面抠版本号。两条独立证据：
@@ -65,10 +105,20 @@ var releaseVersionPatterns = []*regexp.Regexp{
 func init() {
 	claimVersionValue.Store(claimVersionFloor)
 	claimVersionLastErr.Store("")
+	claimVersionSource.Store("floor")
 	if claimVersionOverride != "" {
 		claimVersionValue.Store(claimVersionOverride)
+		claimVersionSource.Store("env")
 		// 显式指定 = 用户接管，永不自动刷新。
 		claimVersionNextAt.Store(1 << 62)
+		return
+	}
+	// 启动时先加载持久化的 LKG：/releases 拉取失败或还没回来时，至少有一个
+	// 经过实际领取验证的版本可用，而不是直接掉到 3.17.1 的硬下限。
+	claimVersionLKG = loadClaimVersionState()
+	if claimVersionLKGUsable(claimVersionLKG, time.Now()) {
+		claimVersionValue.Store(claimVersionLKG.LastKnownGood)
+		claimVersionSource.Store("lkg")
 	}
 }
 
@@ -77,17 +127,15 @@ func claimAppVersion() string {
 	return claimVersionValue.Load().(string)
 }
 
-// claimVersionStatus 给面板/健康检查看：当前版本、来源、最近错误。
+// claimVersionStatus 给面板/健康检查看：当前版本、来源、LKG、漂移和最近错误。
 func claimVersionStatus() map[string]any {
+	source, _ := claimVersionSource.Load().(string)
+	if source == "" {
+		source = "floor"
+	}
 	out := map[string]any{
 		"version": claimAppVersion(),
-		"source":  "floor",
-	}
-	switch {
-	case claimVersionOverride != "":
-		out["source"] = "env"
-	case claimVersionFetched.Load() > 0:
-		out["source"] = "releases"
+		"source":  source,
 	}
 	if at := claimVersionFetched.Load(); at > 0 {
 		out["fetchedAt"] = at
@@ -95,6 +143,27 @@ func claimVersionStatus() map[string]any {
 	if msg, _ := claimVersionLastErr.Load().(string); msg != "" {
 		out["error"] = msg
 	}
+	claimVersionStateMu.Lock()
+	st := claimVersionLKG
+	claimVersionStateMu.Unlock()
+	if st.LastKnownGood != "" {
+		out["lastKnownGood"] = st.LastKnownGood
+		out["lkgUpdatedAt"] = st.UpdatedAt
+		out["lkgEvidence"] = st.Evidence
+	}
+	if st.Previous != "" {
+		out["previous"] = st.Previous
+	}
+	if st.BadVersion != "" {
+		out["badVersion"] = st.BadVersion
+		out["badUntil"] = st.BadUntil
+	}
+	if st.Candidate != "" {
+		out["candidate"] = st.Candidate
+		out["failureStreak"] = st.FailureStreak
+	}
+	out["appVersion"] = appVersion
+	out["drift"] = compareVersions(claimAppVersion(), appVersion) > 0
 	return out
 }
 
@@ -132,9 +201,24 @@ func ensureClaimVersion() {
 			return
 		}
 		current := claimAppVersion()
-		if compareVersions(version, current) > 0 {
-			claimVersionValue.Store(version)
-			log.Printf("活动客户端版本更新：%s → %s（来自 %s）", current, version, claimVersionURL)
+		now := time.Now()
+		claimVersionStateMu.Lock()
+		badVersion, badUntil := claimVersionLKG.BadVersion, claimVersionLKG.BadUntil
+		claimVersionStateMu.Unlock()
+		if version == badVersion && now.Unix() < badUntil {
+			log.Printf("活动客户端版本 %s 在降级冷却期内（到 %s），暂时跳过",
+				version, time.Unix(badUntil, 0).Format("2006-01-02 15:04"))
+		} else if compareVersions(version, current) >= 0 {
+			if compareVersions(version, current) > 0 {
+				claimVersionValue.Store(version)
+				log.Printf("活动客户端版本更新：%s → %s（来自 %s）", current, version, claimVersionURL)
+			}
+			claimVersionSource.Store("releases")
+			noteClaimVersionCandidate(version, now)
+			if compareVersions(version, appVersion) > 0 {
+				log.Printf("警告：活动/领取版本 %s 高于模型版本 %s——balance 的 Start Plan 发放会用动态版本兜底（quotaProvisionVersion），模型请求版本仍按单账号 A/B 流程单独升级",
+					version, appVersion)
+			}
 		}
 		claimVersionLastErr.Store("")
 		claimVersionFetched.Store(time.Now().Unix())
@@ -214,4 +298,194 @@ func versionParts(v string) [3]int {
 		out[i] = n
 	}
 	return out
+}
+
+// ---------- last-known-good（LKG） ----------
+//
+// 设计取舍：claimVersionFloor 是编译期硬下限，永远不在运行时改写；LKG 是
+// 「动态版本被实际领取验证过」的持久化副本，只在 /releases 拉取失败或启动
+// 早期使用。提升要 3 个不同账号成功、候选版本已用满 6 小时、且没有 3001
+// 连击；降级只认 3001（1004 是定向投放、3012 是出口/风控，都可能是账号
+// 信号而不是版本信号）。跨 major 默认不自动提升，避免 5.x 未经 A/B 就被
+// 固化成兜底版本。
+
+func claimVersionStatePath() string {
+	return filepath.Join(envOr("ZCODE_GATEWAY_DATA", "data"), "claimversion.json")
+}
+
+func loadClaimVersionState() claimVersionState {
+	data, err := os.ReadFile(claimVersionStatePath())
+	if err != nil {
+		return claimVersionState{}
+	}
+	var st claimVersionState
+	if err := json.Unmarshal(data, &st); err != nil {
+		log.Printf("claimversion: 状态文件损坏，按空状态处理: %v", err)
+		return claimVersionState{}
+	}
+	return st
+}
+
+// saveClaimVersionStateLocked 调用方必须持有 claimVersionStateMu。
+func saveClaimVersionStateLocked() {
+	data, err := json.MarshalIndent(claimVersionLKG, "", "  ")
+	if err != nil {
+		log.Printf("claimversion: 序列化状态失败: %v", err)
+		return
+	}
+	path := claimVersionStatePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		log.Printf("claimversion: 创建目录失败: %v", err)
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		log.Printf("claimversion: 写临时状态失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		log.Printf("claimversion: 落盘状态失败: %v", err)
+	}
+}
+
+func claimVersionMajorAllowed(version string) bool {
+	floorMajor := versionParts(claimVersionFloor)[0]
+	return versionParts(version)[0] <= floorMajor+claimVersionLKGMaxMajorBump
+}
+
+// claimVersionLKGUsable 判断持久化的 LKG 现在能不能当兜底：必须高于硬下限、
+// 未过期、未被标记为坏版本，且 major 在允许范围内。
+func claimVersionLKGUsable(st claimVersionState, now time.Time) bool {
+	if st.LastKnownGood == "" || compareVersions(st.LastKnownGood, claimVersionFloor) <= 0 {
+		return false
+	}
+	if st.UpdatedAt <= 0 || now.Unix()-st.UpdatedAt > int64(claimVersionLKGMaxAge.Seconds()) {
+		return false
+	}
+	if st.BadVersion == st.LastKnownGood && now.Unix() < st.BadUntil {
+		return false
+	}
+	return claimVersionMajorAllowed(st.LastKnownGood)
+}
+
+// noteClaimVersionCandidate 在当前动态版本变化时重置验证证据。
+func noteClaimVersionCandidate(version string, now time.Time) {
+	if version == "" {
+		return
+	}
+	claimVersionStateMu.Lock()
+	defer claimVersionStateMu.Unlock()
+	if claimVersionLKG.Candidate == version {
+		return
+	}
+	claimVersionLKG.Candidate = version
+	claimVersionLKG.Evidence = claimVersionEvidence{FirstAt: now.Unix()}
+	claimVersionLKG.FailureStreak = 0
+	saveClaimVersionStateLocked()
+}
+
+// claimVersionPromotionReady 是纯函数，便于单测：候选版本是否已经够格提升。
+func claimVersionPromotionReady(st claimVersionState, now time.Time, current string, minAge time.Duration) bool {
+	if current == "" || st.Candidate != current || st.FailureStreak > 0 {
+		return false
+	}
+	if compareVersions(current, claimVersionFloor) <= 0 || !claimVersionMajorAllowed(current) {
+		return false
+	}
+	if st.Evidence.Successes < claimVersionLKGPromoteOK || len(st.Evidence.Accounts) < claimVersionLKGPromoteOK {
+		return false
+	}
+	if st.Evidence.FirstAt <= 0 || now.Unix()-st.Evidence.FirstAt < int64(minAge.Seconds()) {
+		return false
+	}
+	return true
+}
+
+// recordClaimVersionSuccess 在一次真实领取成功后累计证据，够格时提升 LKG。
+// 只统计当前来自 /releases 的版本：env 接管、LKG/floor 兜底期间不产生新
+// 的验证结论。
+func recordClaimVersionSuccess(accountID string) {
+	source, _ := claimVersionSource.Load().(string)
+	if source != "releases" {
+		return
+	}
+	current := claimAppVersion()
+	now := time.Now()
+	claimVersionStateMu.Lock()
+	defer claimVersionStateMu.Unlock()
+	if claimVersionLKG.Candidate != current {
+		claimVersionLKG.Candidate = current
+		claimVersionLKG.Evidence = claimVersionEvidence{FirstAt: now.Unix()}
+		claimVersionLKG.FailureStreak = 0
+	}
+	ev := &claimVersionLKG.Evidence
+	ev.Successes++
+	ev.LastAt = now.Unix()
+	if ev.FirstAt == 0 {
+		ev.FirstAt = now.Unix()
+	}
+	if accountID != "" && len(ev.Accounts) < claimVersionLKGMaxAccounts {
+		found := false
+		for _, id := range ev.Accounts {
+			if id == accountID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ev.Accounts = append(ev.Accounts, accountID)
+		}
+	}
+	if claimVersionPromotionReady(claimVersionLKG, now, current, claimVersionLKGMinAge) {
+		claimVersionLKG.Previous = claimVersionLKG.LastKnownGood
+		claimVersionLKG.LastKnownGood = current
+		claimVersionLKG.UpdatedAt = now.Unix()
+		claimVersionLKG.BadVersion = ""
+		claimVersionLKG.BadUntil = 0
+		claimVersionLKG.Evidence = claimVersionEvidence{}
+		claimVersionLKG.FailureStreak = 0
+		log.Printf("活动客户端版本 LKG 提升：%s（上一版 %s，%d 个账号验证）",
+			current, claimVersionLKG.Previous, claimVersionLKGPromoteOK)
+	}
+	saveClaimVersionStateLocked()
+}
+
+// recordClaimVersionFailure 只在 3001（参数/头不一致，通常是版本闸门）时
+// 记版本失败；1004/3012 不参与降级，避免把账号资格或出口风控误判成版本问题。
+func recordClaimVersionFailure(code int) {
+	if code != 3001 {
+		return
+	}
+	source, _ := claimVersionSource.Load().(string)
+	if source != "releases" {
+		return
+	}
+	current := claimAppVersion()
+	now := time.Now()
+	claimVersionStateMu.Lock()
+	defer claimVersionStateMu.Unlock()
+	claimVersionLKG.FailureStreak++
+	if claimVersionLKG.FailureStreak < claimVersionLKGPromoteOK {
+		saveClaimVersionStateLocked()
+		return
+	}
+	fallback := claimVersionLKG.Previous
+	if fallback == "" || compareVersions(fallback, claimVersionFloor) <= 0 || !claimVersionMajorAllowed(fallback) {
+		fallback = claimVersionFloor
+	}
+	claimVersionLKG.BadVersion = current
+	claimVersionLKG.BadUntil = now.Add(claimVersionBadCooldown).Unix()
+	claimVersionLKG.Candidate = ""
+	claimVersionLKG.Evidence = claimVersionEvidence{}
+	claimVersionLKG.FailureStreak = 0
+	saveClaimVersionStateLocked()
+	claimVersionValue.Store(fallback)
+	if fallback == claimVersionFloor {
+		claimVersionSource.Store("floor")
+	} else {
+		claimVersionSource.Store("lkg")
+	}
+	log.Printf("活动客户端版本降级：%s → %s（连续 %d 次 3001，冷却到 %s）",
+		current, fallback, claimVersionLKGPromoteOK,
+		time.Unix(claimVersionLKG.BadUntil, 0).Format("2006-01-02 15:04"))
 }

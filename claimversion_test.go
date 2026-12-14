@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 // 版本号只升不降：解析结果比当前值旧时忽略。compareVersions 是这条规则的实现。
 func TestCompareVersions(t *testing.T) {
@@ -55,5 +60,133 @@ func TestClaimVersionFloor(t *testing.T) {
 	}
 	if got := versionParts(claimVersionFloor); got[0] < 3 {
 		t.Fatalf("claimVersionFloor major = %d, want >= 3", got[0])
+	}
+}
+
+func TestClaimVersionMajorAllowed(t *testing.T) {
+	cases := map[string]bool{
+		"4.2.0":  true,  // 3.x floor + 1 个 major
+		"5.0.0":  false, // 跨两个 major，必须人工
+		"3.17.1": true,
+		"":       true, // 解析成 0.0.0，不高于上限
+	}
+	for v, want := range cases {
+		if got := claimVersionMajorAllowed(v); got != want {
+			t.Errorf("claimVersionMajorAllowed(%q) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+func TestClaimVersionLKGUsable(t *testing.T) {
+	now := time.Now()
+	valid := claimVersionState{LastKnownGood: "4.2.0", UpdatedAt: now.Add(-time.Hour).Unix()}
+	if !claimVersionLKGUsable(valid, now) {
+		t.Fatal("valid LKG should be usable")
+	}
+	if claimVersionLKGUsable(claimVersionState{LastKnownGood: claimVersionFloor, UpdatedAt: now.Unix()}, now) {
+		t.Fatal("floor must not be treated as LKG")
+	}
+	if claimVersionLKGUsable(claimVersionState{LastKnownGood: "4.2.0", UpdatedAt: now.Add(-claimVersionLKGMaxAge - time.Hour).Unix()}, now) {
+		t.Fatal("expired LKG must not be usable")
+	}
+	bad := claimVersionState{LastKnownGood: "4.2.0", UpdatedAt: now.Unix(),
+		BadVersion: "4.2.0", BadUntil: now.Add(time.Hour).Unix()}
+	if claimVersionLKGUsable(bad, now) {
+		t.Fatal("bad LKG must not be usable while cooling down")
+	}
+	bad.BadUntil = now.Add(-time.Hour).Unix()
+	if !claimVersionLKGUsable(bad, now) {
+		t.Fatal("LKG should be usable after cooldown")
+	}
+	if claimVersionLKGUsable(claimVersionState{LastKnownGood: "5.0.0", UpdatedAt: now.Unix()}, now) {
+		t.Fatal("cross-major LKG must not be auto-promoted")
+	}
+}
+
+func TestClaimVersionPromotionReady(t *testing.T) {
+	now := time.Now()
+	base := claimVersionState{
+		Candidate: "4.2.0",
+		Evidence: claimVersionEvidence{
+			Successes: 3,
+			Accounts:  []string{"a", "b", "c"},
+			FirstAt:   now.Add(-7 * time.Hour).Unix(),
+		},
+	}
+	if !claimVersionPromotionReady(base, now, "4.2.0", claimVersionLKGMinAge) {
+		t.Fatal("3 accounts x 3 successes x 7h should be ready")
+	}
+	notEnough := base
+	notEnough.Evidence.Successes = 2
+	if claimVersionPromotionReady(notEnough, now, "4.2.0", claimVersionLKGMinAge) {
+		t.Fatal("2 successes must not promote")
+	}
+	fewAccounts := base
+	fewAccounts.Evidence.Accounts = []string{"a", "b"}
+	if claimVersionPromotionReady(fewAccounts, now, "4.2.0", claimVersionLKGMinAge) {
+		t.Fatal("2 accounts must not promote")
+	}
+	young := base
+	young.Evidence.FirstAt = now.Add(-time.Hour).Unix()
+	if claimVersionPromotionReady(young, now, "4.2.0", claimVersionLKGMinAge) {
+		t.Fatal("young candidate must not promote")
+	}
+	if claimVersionPromotionReady(base, now, "4.1.2", claimVersionLKGMinAge) {
+		t.Fatal("candidate mismatch must not promote")
+	}
+	failing := base
+	failing.FailureStreak = 1
+	if claimVersionPromotionReady(failing, now, "4.2.0", claimVersionLKGMinAge) {
+		t.Fatal("failure streak must block promotion")
+	}
+	if claimVersionPromotionReady(base, now, "5.0.0", claimVersionLKGMinAge) {
+		t.Fatal("cross-major must not promote")
+	}
+}
+
+func TestClaimVersionStateRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ZCODE_GATEWAY_DATA", dir)
+	claimVersionStateMu.Lock()
+	old := claimVersionLKG
+	claimVersionLKG = claimVersionState{
+		LastKnownGood: "4.2.0",
+		Previous:      "4.1.2",
+		UpdatedAt:     123,
+		Candidate:     "4.2.0",
+		Evidence: claimVersionEvidence{
+			Successes: 3,
+			Accounts:  []string{"a", "b", "c"},
+			FirstAt:   1,
+			LastAt:    2,
+		},
+	}
+	saveClaimVersionStateLocked()
+	claimVersionStateMu.Unlock()
+	defer func() {
+		claimVersionStateMu.Lock()
+		claimVersionLKG = old
+		claimVersionStateMu.Unlock()
+	}()
+	if _, err := os.Stat(filepath.Join(dir, "claimversion.json")); err != nil {
+		t.Fatalf("state file missing: %v", err)
+	}
+	got := loadClaimVersionState()
+	if got.LastKnownGood != "4.2.0" || got.Previous != "4.1.2" || got.UpdatedAt != 123 {
+		t.Fatalf("round trip mismatch: %#v", got)
+	}
+	if got.Evidence.Successes != 3 || len(got.Evidence.Accounts) != 3 {
+		t.Fatalf("evidence mismatch: %#v", got.Evidence)
+	}
+}
+
+func TestClaimVersionStateCorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ZCODE_GATEWAY_DATA", dir)
+	if err := os.WriteFile(filepath.Join(dir, "claimversion.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadClaimVersionState(); got.LastKnownGood != "" {
+		t.Fatalf("corrupt state should be empty, got %#v", got)
 	}
 }

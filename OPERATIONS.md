@@ -212,6 +212,29 @@ start-plan 不走这套：它不在客户端配置里，上游也不会给它下
 `contrib/claimer` 会跳过还没到点的账号；回执没带 `next_at` 才回落到固定 6 小时缓存。
 好处是省验证码——每解一次码都要开一次 Chromium。
 
+## 新号 Start Plan 发放（2026-12-14）
+
+新号的 8M Start Plan（5 天、GLM-5.4 3M/天 + Flash 5M/天）在
+`billing/balance` 里是**按客户端版本发放**的：模型版本 4.1.2/4.0.0 读不到，
+动态最新版 4.2.0 读一次才会创建 plan；创建后 4.1.2 也能看到并正常请求。
+
+所以 `tryBalanceWith` 在「合法的空结果」上会自动用动态最新版再读一次
+（`quotaProvisionVersion`）：
+
+- 默认开；`ZCODE_QUOTA_PROVISION=0` 关闭；
+- 兜底版本下限 `ZCODE_QUOTA_MIN_VERSION`（默认 4.2.0），低于它的版本不做发放；
+- 成功日志：`quota: <label> 用 4.1.2 读不到套餐，provisioning 版本 4.2.0 读到 plans=N balances=N`。
+
+`claimversion.go` 另有 last-known-good（LKG）：动态版本至少 3 个不同账号
+领取成功、候选版本用满 6 小时才提升，落盘 `data/claimversion.json`；
+连续 3 次 3001 会降级并冷却 6 小时。1004/3012 不参与版本降级。
+`/health` 的 `claimVersion` 里能看到 `lastKnownGood`、`drift`、`badUntil`。
+- 没发过套餐的号（`granted==0`）批量发放时用 `ZCODE_QUOTA_PROVISION_ROTATE_SEC`（默认 5s）
+  轮换中继出口，避免 30s 节流把整批号拖成几十小时；即使轮换被节流也会用当前出口试一次。
+
+新号导入后 `ZC_NEW_ACCOUNT_GRACE_HOURS`（默认 24h）内即使 `granted==0` 也不自动禁用，
+避免换池当天池子清零；`--scan` 也不再被 19-21 领取时段挡住。
+
 ## 面板安全
 
 - **登录爆破防护**：同 IP 连续失败 5 次锁 5 分钟，来源优先取 `Cf-Connecting-Ip`

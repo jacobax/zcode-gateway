@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -170,20 +171,32 @@ func (s *Server) refreshQuota(ctx context.Context, acc *Account) error {
 	}
 
 	// 首次激活按出口 IP 限流（每个 IP 约 5 个号）：直连读不到任何套餐时，
-	// 换一个中继出口再试一次。已激活的号直连就能读到，不会走到这里。
+	// 走中继再试一次。已激活的号直连就能读到，不会走到这里。
+	//
+	// granted==0 的号按「批量发放」处理：用更短的轮换间隔（默认 5s），一轮
+	// 41 个号就能走 10+ 个出口；否则 30s 节流会把 37 个新号的发放拖成几十
+	// 小时。即使轮换被节流，也用当前中继出口试一次——这个出口可能还有名额。
 	if balanceErr == nil && len(balancePlans) == 0 && len(balances) == 0 &&
 		quotaRotateFallback() && s.upstream.HasClaimProxy() {
-		if ip := rotateQuotaExit(ctx, s.upstream); ip != "" {
-			retry, retryErr := s.tryBalanceWith(ctx, s.upstream.Claim(), acc, currentPlan)
-			if retryErr == nil && retry != nil {
-				balanceResp = retry
-				balances = retry.Data.Balances
-				balancePlans = retry.Data.Plans
+		wait := quotaRotateWait
+		if acc.Quota.Granted == 0 {
+			wait = quotaProvisionRotateWait()
+		}
+		ip := rotateQuotaExit(ctx, s.upstream, wait)
+		retry, retryErr := s.tryBalanceWith(ctx, s.upstream.Claim(), acc, currentPlan)
+		if retryErr == nil && retry != nil {
+			balanceResp = retry
+			balances = retry.Data.Balances
+			balancePlans = retry.Data.Plans
+			if ip != "" {
 				log.Printf("quota: %s 直连无套餐，换出口 %s 后 plans=%d balances=%d",
 					acc.Label, ip, len(balancePlans), len(balances))
-			} else if retryErr != nil {
-				log.Printf("quota: %s 换出口 %s 重试失败: %v", acc.Label, ip, retryErr)
+			} else {
+				log.Printf("quota: %s 直连无套餐，用当前中继出口 plans=%d balances=%d",
+					acc.Label, len(balancePlans), len(balances))
 			}
+		} else if retryErr != nil {
+			log.Printf("quota: %s 中继出口重试失败: %v", acc.Label, retryErr)
 		}
 	}
 
@@ -601,10 +614,67 @@ func (s *Server) tryBalance(ctx context.Context, acc *Account, plan *PlanInfo) (
 	return s.tryBalanceWith(ctx, s.quotaHTTP(), acc, plan)
 }
 
+// quotaProvisionFloor 是「能发放新号 Start Plan」的最低活动客户端版本。
+//
+// 2026-12-14 实测：balance 用 4.1.2 读不到 zcode-v3-start-plan-0817（新号 8M，
+// 5 天、GLM-5.4 3M/天 + Flash 5M/天），换成 4.2.0 读一次后 plan 才被创建；
+// 创建后 4.1.2 也能看到并正常使用。也就是说版本在这里是「发放/激活」的闸门，
+// 不是永久的读取视图。默认值跟着官方当时的最新版走，可用
+// ZCODE_QUOTA_MIN_VERSION 覆盖；ZCODE_QUOTA_PROVISION=0 可整体关闭。
+const quotaProvisionFloor = "4.2.0"
+
+// quotaProvisionVersion 返回 balance 的兜底发放版本：动态最新版，且必须
+// 不低于 quotaProvisionFloor、与当前模型版本不同。空 = 不做兜底。
+func quotaProvisionVersion() string {
+	switch strings.ToLower(strings.TrimSpace(envOr("ZCODE_QUOTA_PROVISION", "1"))) {
+	case "0", "false", "off", "no":
+		return ""
+	}
+	ensureClaimVersion()
+	version := claimAppVersion()
+	if version == "" || compareVersions(version, appVersion) == 0 {
+		return ""
+	}
+	floor := strings.TrimSpace(envOr("ZCODE_QUOTA_MIN_VERSION", quotaProvisionFloor))
+	if compareVersions(version, floor) < 0 {
+		return ""
+	}
+	return version
+}
+
 // tryBalanceWith 用指定出口读一次 balance；换出口重试时传中继的 doer。
+//
+// 先用模型版本（appVersion）读；如果读到了合法的空结果，再用动态最新版
+// （quotaProvisionVersion）试一次。后者负责让上游创建新号的 Start Plan，
+// 创建之后 appVersion 的后续读取就能看到它。兜底失败不影响主结果：宁可
+// 保持 api-empty，也不要因为一次 3001 把整次刷新判成网络失败。
 func (s *Server) tryBalanceWith(ctx context.Context, doer HTTPDoer, acc *Account, plan *PlanInfo) (*PlanResponse, error) {
+	resp, err := s.balanceWithVersion(ctx, doer, acc, plan, appVersion)
+	if err != nil || resp == nil || len(resp.Data.Plans) > 0 || len(resp.Data.Balances) > 0 {
+		return resp, err
+	}
+	provision := quotaProvisionVersion()
+	if provision == "" {
+		return resp, nil
+	}
+	retry, retryErr := s.balanceWithVersion(ctx, doer, acc, plan, provision)
+	if retryErr != nil || retry == nil {
+		return resp, nil
+	}
+	if len(retry.Data.Plans) > 0 || len(retry.Data.Balances) > 0 {
+		log.Printf("quota: %s 用 %s 读不到套餐，provisioning 版本 %s 读到 plans=%d balances=%d",
+			acc.Label, appVersion, provision, len(retry.Data.Plans), len(retry.Data.Balances))
+		return retry, nil
+	}
+	return resp, nil
+}
+
+// balanceWithVersion 是指定版本的 balance 读取。Query 与两个版本头必须同值：
+// 上游按 UA / X-ZCode-App-Version 判断客户端身份，只改 query 不够。
+func (s *Server) balanceWithVersion(ctx context.Context, doer HTTPDoer, acc *Account, plan *PlanInfo, version string) (*PlanResponse, error) {
 	base := upstreamBase() + "/api/v1/zcode-plan/billing/balance"
 	headers := s.profileHeaders(acc)
+	applyClientVersion(headers, version)
 	headers["Authorization"] = "Bearer " + acc.ZcodeJWT
 	headers["Accept"] = "application/json"
 	headers["X-Request-Id"] = randomUUID()
@@ -613,7 +683,7 @@ func (s *Server) tryBalanceWith(ctx context.Context, doer HTTPDoer, acc *Account
 	headers["X-Query-Id"] = "01" + randomHex(11)
 	headers["X-ZCode-Query-Source"] = "main_turn"
 	headers["X-Session-Id"] = "session_" + randomHex(16)
-	query := "?app_version=" + appVersion
+	query := "?app_version=" + version
 	if plan != nil && plan.UserPlanID != "" {
 		query += "&user_plan_id=" + plan.UserPlanID
 	}
@@ -650,14 +720,28 @@ var (
 	quotaRotateWait = 30 * time.Second
 )
 
-// rotateQuotaExit 按 30 秒节流换一次中继出口；返回新出口，空 = 没换。
-// 节流是必须的：一轮 refreshAllQuotas 会连续给多个未激活号重试，
-// 不压住的话每个号都会断一次隧道。
-func rotateQuotaExit(ctx context.Context, u *Upstream) string {
+// quotaProvisionRotateWait 是 granted==0 的号在批量发放时的出口轮换间隔。
+// 默认 5s（一轮 41 个号能走 10+ 个出口）；ZCODE_QUOTA_PROVISION_ROTATE_SEC
+// 覆盖，<=0 回落 30s 的正常间隔。
+func quotaProvisionRotateWait() time.Duration {
+	raw := strings.TrimSpace(envOr("ZCODE_QUOTA_PROVISION_ROTATE_SEC", "5"))
+	sec, err := strconv.Atoi(raw)
+	if err != nil || sec <= 0 {
+		return quotaRotateWait
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// rotateQuotaExit 按 wait 节流换一次中继出口；返回新出口，空 = 没换。
+// 正常额度刷新用 30s；没发过套餐的新号用更短的间隔，避免整批发放被节流拖慢。
+func rotateQuotaExit(ctx context.Context, u *Upstream, wait time.Duration) string {
+	if wait <= 0 {
+		wait = quotaRotateWait
+	}
 	now := time.Now().Unix()
 	for {
 		last := quotaRotateAt.Load()
-		if now-last < int64(quotaRotateWait.Seconds()) {
+		if now-last < int64(wait.Seconds()) {
 			return ""
 		}
 		if quotaRotateAt.CompareAndSwap(last, now) {

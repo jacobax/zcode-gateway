@@ -113,6 +113,7 @@ pe 虚拟机上会 stall（实测 `[pe-stall] pe.075.…`，退出码 2）。真
 | `ZC_RELAY_ROTATE_URL` | 空 | 本地中继的 `/rotate` 地址；设了就在每次 claim 前换一个出口 IP |
 | `ZC_AUTO_MANAGE` | `1` | 按额度自动启停（旧名 `ZC_AUTO_ENABLE` 仍可用） |
 | `ZC_EMPTY_ROUNDS` | `2` | 连续几轮查不到额度才禁用 |
+| `ZC_NEW_ACCOUNT_GRACE_HOURS` | `24` | 新号导入后多少小时内不因「无额度」自动禁用（等 Start Plan 发放） |
 
 ## 已知的上游坑
 

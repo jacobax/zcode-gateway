@@ -41,6 +41,7 @@ claimEgress 要设成 proxy/proxy_fallback，别用 direct_fallback——后者�
   ZC_RELAY_PROXY_URL    中继的代理地址，solver 也走它（默认从上面那个推导）
   ZC_AUTO_MANAGE        1 = 按额度自动启停（默认 1，旧名 ZC_AUTO_ENABLE 仍可用）
   ZC_EMPTY_ROUNDS       连续几轮无额度才禁用，默认 2
+  ZC_NEW_ACCOUNT_GRACE_HOURS  新号导入后多少小时内不因「无额度」自动禁用，默认 24
   ZC_ENABLE_AFTER_CLAIM  1 = 领到套餐后自动启用该账号（默认 1）
   ZC_DISABLED_MARKER    额外认这个 lastError 标记的禁用号（默认「迁移时停用」）
 """
@@ -88,6 +89,12 @@ RETRY_SKIP_HOURS = float(os.environ.get("ZC_RETRY_SKIP_HOURS", "6"))
 SHORT_WINDOW_HOURS = float(os.environ.get("ZC_SHORT_WINDOW_HOURS", "12"))
 AUTO_MANAGE = os.environ.get("ZC_AUTO_MANAGE", os.environ.get("ZC_AUTO_ENABLE", "1")) == "1"
 EMPTY_ROUNDS = max(1, int(os.environ.get("ZC_EMPTY_ROUNDS", "2")))
+# 新号导入后上游可能还没发放 Start Plan（版本/出口闸门），这段时间不要因为
+# 「granted==0」把号禁掉，否则换池当天池子直接清零。默认 24 小时。
+try:
+    NEW_ACCOUNT_GRACE_HOURS = max(0.0, float(os.environ.get("ZC_NEW_ACCOUNT_GRACE_HOURS", "24")))
+except ValueError:
+    NEW_ACCOUNT_GRACE_HOURS = 24.0
 # 领到套餐后自动启用该账号：不管当初是谁禁用的（脚本/迁移/手动），
 # 只要能领到就说明它又有产能了。
 ENABLE_AFTER_CLAIM = os.environ.get("ZC_ENABLE_AFTER_CLAIM", "1") == "1"
@@ -461,6 +468,23 @@ def save_quota_state(st):
         say(f"    WARN: 额度状态写入失败 {e}")
 
 
+def within_new_account_grace(account, now):
+    """新号导入后的保护期：上游还没发放 Start Plan 时不要急着禁用。
+
+    createdAt 来自面板 /api/accounts 的账号摘要（unix 秒）。拿不到或为 0 时
+    保守返回 False，避免把老号误判成新号。
+    """
+    if NEW_ACCOUNT_GRACE_HOURS <= 0:
+        return False
+    try:
+        created = int(account.get("createdAt") or 0)
+    except (TypeError, ValueError):
+        return False
+    if created <= 0:
+        return False
+    age = now - created
+    return 0 <= age < NEW_ACCOUNT_GRACE_HOURS * 3600
+
 def manage_pass(accounts):
     """按额度自动启停，返回 (启用数, 禁用数)。
 
@@ -540,6 +564,10 @@ def manage_pass(accounts):
 
         if a.get("enabled"):
             if fresh and granted == 0 and remaining == 0:
+                if within_new_account_grace(a, now):
+                    streaks.pop(aid, None)
+                    say(f"  {label}: 新号未满 {NEW_ACCOUNT_GRACE_HOURS:g}h，暂不禁用（等 Start Plan 发放）")
+                    continue
                 streaks[aid] = streaks.get(aid, 0) + 1
                 if streaks[aid] < EMPTY_ROUNDS:
                     say(f"  {label}: 无任何额度（{streaks[aid]}/{EMPTY_ROUNDS}），再观察一轮")
@@ -722,7 +750,9 @@ def main():
 
     # 领取只在活动开放时段做。额度启停（上面那步）照常每小时跑——否则
     # 23:00 额度到账、号要等到第二天 19:00 才被启用，白等 20 小时。
-    if not DRY and not NOW and not in_claim_window():
+    # --scan 是「新批次探测器」：它的职责就是在 19-21 点之外发现开闸，
+    # 发现后由 scan_round.sh 用 --now 立刻抢领。所以 scan 不能被领取时段挡住。
+    if not DRY and not NOW and not SCAN and not in_claim_window():
         say(f"  当前不在领取时段（ZC_CLAIM_WINDOW={CLAIM_WINDOW or '不限'}，"
             f"按 {CLAIM_TZ}），本轮只做额度启停；需要立刻领取请用面板「领取」按钮")
         return 0

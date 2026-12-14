@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"math/rand/v2"
+	"strings"
 	"time"
 )
 
@@ -317,6 +318,18 @@ func (s *Server) profileHeaders(acc *Account) map[string]string {
 	return h
 }
 
+// applyClientVersion 把 billing/claim 这族请求的客户端版本改成指定值。
+// 上游按 UA / X-ZCode-App-Version 判断客户端版本，三处（两个头 + query 的
+// app_version）必须同值；调用方负责 query 部分。
+func applyClientVersion(h map[string]string, version string) {
+	version = strings.TrimSpace(version)
+	if version == "" || version == appVersion {
+		return
+	}
+	h["User-Agent"] = "ZCode/" + version
+	h["X-ZCode-App-Version"] = version
+}
+
 // claimHeaders 是活动/领取这一族的请求头：设备身份和指纹跟模型请求完全一致，
 // 只把客户端版本换成活动接口认的那个（claimAppVersion()，见 claimversion.go）。
 // 上游的活动按版本下发——低于门槛时 marketing/touch 回空、领取回 1004；
@@ -328,10 +341,7 @@ func (s *Server) claimHeaders(acc *Account) map[string]string {
 	ensureClaimVersion()
 	version := claimAppVersion()
 	h := s.profileHeaders(acc)
-	if version != "" && version != appVersion {
-		h["User-Agent"] = "ZCode/" + version
-		h["X-ZCode-App-Version"] = version
-	}
+	applyClientVersion(h, version)
 	return h
 }
 
