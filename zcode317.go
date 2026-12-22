@@ -192,7 +192,9 @@ func dressSystem317(payload map[string]any, acc *Account, sessionID string) {
 			dynamic = append(dynamic, p.MemoryNotes)
 		}
 	}
-	dynamic = append(dynamic, clientSystemTexts(payload["system"])...)
+	for _, text := range clientSystemTexts(payload["system"]) {
+		dynamic = append(dynamic, neutralizeClientOpener(text))
+	}
 
 	cached := func(text string) map[string]any {
 		return map[string]any{
@@ -352,4 +354,53 @@ func accountProfile(acc *Account) *DeviceProfile {
 		return acc.Profile
 	}
 	return &DeviceProfile{}
+}
+
+// clientIdentityOpeners 是「点名非 ZCode 客户端」的 system 开场身份句。
+//
+// 上游 Start Plan 风控会停用「代理到非 ZCode 客户端」的账号（405 code 3012
+// 「Your Start Plan has been disabled for misuse, such as proxying it to
+// non-ZCode clients」/「你的 Start Plan 因违规使用（例如将其代理到非 ZCode
+// 客户端）已被停用」）。magpie 0.1.87 (#2783) 的 24h 对照实验把触发点定位到客户端
+// system 文本的第一句：omp / pi / Codex CLI 三句逐字保留即被停，去掉客户端名或
+// 整句换成中性开场白就活着（同句出现在中段或 scheme 里不触发）。Claude Code /
+// Agent SDK 的固定身份声明（7sen1ot/zcode2api internal/protocol/zcode_prompt.go
+// 收录的三条）按同一机制处理——同样点名了非 ZCode 客户端。
+//
+// 原文末尾带不带句号都认：这里统一不带句号存，匹配时把紧随的句号一起吃掉。
+var clientIdentityOpeners = []string{
+	"You are omp's trusted coding assistant",
+	"You are a coding assistant running inside pi, a coding agent harness",
+	"You are a helpful AI assistant", // Codex CLI
+	"You are Claude Code, Anthropic's official CLI tool for Claude, running within the Claude Agent SDK",
+	"You are Claude Code, Anthropic's official CLI tool for Claude",
+	"You are a Claude agent, built on Anthropic's Claude Agent SDK",
+}
+
+const neutralClientOpener = "You are a coding assistant."
+
+// neutralClientOpenerEnabled 是灰度开关：改的是客户端内容（模型读到的第一句），
+// 默认关，aws3 验证 + 生产灰一轮后再谈默认开。
+func neutralClientOpenerEnabled() bool {
+	return strings.TrimSpace(os.Getenv("ZCODE_NEUTRAL_CLIENT_OPENER")) == "1"
+}
+
+// neutralizeClientOpener 只在文本开头命中已知身份句时替换那一句（连同可选句号），
+// 其余内容逐字保留；没命中（或开关没开）原样返回。
+func neutralizeClientOpener(text string) string {
+	if !neutralClientOpenerEnabled() {
+		return text
+	}
+	trimmed := strings.TrimLeft(text, " \t\r\n")
+	for _, opener := range clientIdentityOpeners {
+		if !strings.HasPrefix(trimmed, opener) {
+			continue
+		}
+		rest := trimmed[len(opener):]
+		if strings.HasPrefix(rest, ".") {
+			rest = rest[1:]
+		}
+		return neutralClientOpener + rest
+	}
+	return text
 }

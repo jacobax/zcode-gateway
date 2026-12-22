@@ -254,3 +254,57 @@ func TestDressSystem317NoSkillTool(t *testing.T) {
 		t.Fatal("没有 Skill 工具时不该带技能指引段")
 	}
 }
+
+// 中性开场白（magpie 0.1.87 #2783）：开关打开时，客户端 system 文本第一句若点名
+// 非 ZCode 客户端就换成中性开场白，其余逐字保留；默认关时原样发出。
+func TestNeutralizeClientOpener(t *testing.T) {
+	acc := &Account{User: UserInfo{ID: "u"}, Profile: &DeviceProfile{Platform: "linux"}}
+	dress := func(system any) string {
+		body := map[string]any{
+			"model":    "GLM-5.3-Flash",
+			"system":   system,
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		}
+		dressSystem317(body, acc, "s")
+		return body["system"].([]any)[2].(map[string]any)["text"].(string)
+	}
+
+	// 开关默认关：原文原样进第三块。
+	t.Setenv("ZCODE_NEUTRAL_CLIENT_OPENER", "")
+	raw := "You are omp's trusted coding assistant.\n\nrule A"
+	if third := dress([]any{map[string]any{"type": "text", "text": raw}}); !strings.HasSuffix(third, raw) {
+		t.Fatalf("开关关时不应改写: %q", third[len(third)-120:])
+	}
+
+	t.Setenv("ZCODE_NEUTRAL_CLIENT_OPENER", "1")
+	cases := []struct{ in, want string }{
+		// magpie 实测的三条（带句号）
+		{"You are omp's trusted coding assistant.\n\nrule A", "You are a coding assistant.\n\nrule A"},
+		{"You are a coding assistant running inside pi, a coding agent harness.\nrest", "You are a coding assistant.\nrest"},
+		{"You are a helpful AI assistant.\nrest", "You are a coding assistant.\nrest"},
+		// Claude Code / Agent SDK 三条（不带句号；长的那条先匹配）
+		{"You are Claude Code, Anthropic's official CLI tool for Claude.\nrest", "You are a coding assistant.\nrest"},
+		{"You are Claude Code, Anthropic's official CLI tool for Claude, running within the Claude Agent SDK\nrest", "You are a coding assistant.\nrest"},
+		{"You are a Claude agent, built on Anthropic's Claude Agent SDK\nrest", "You are a coding assistant.\nrest"},
+		// 不在开头 / 不是已知身份句 → 原样
+		{"Some preamble. You are a helpful AI assistant.\nrest", "Some preamble. You are a helpful AI assistant.\nrest"},
+		{"You are ZCode, an interactive agent", "You are ZCode, an interactive agent"},
+		{"You are an interactive agent that helps users with software engineering tasks.", "You are an interactive agent that helps users with software engineering tasks."},
+	}
+	for _, c := range cases {
+		third := dress([]any{map[string]any{"type": "text", "text": c.in}})
+		if !strings.HasSuffix(third, c.want) {
+			tail := third
+			if len(tail) > 160 {
+				tail = tail[len(tail)-160:]
+			}
+			t.Fatalf("client text %q: 第三块尾部应为 %q，得到 %q", c.in, c.want, tail)
+		}
+	}
+
+	// 字符串形式的 system 也走同一条路。
+	third := dress("You are a helpful AI assistant.\nrest")
+	if !strings.HasSuffix(third, "You are a coding assistant.\nrest") {
+		t.Fatalf("字符串 system 未改写: %q", third[len(third)-80:])
+	}
+}
