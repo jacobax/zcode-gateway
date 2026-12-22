@@ -301,6 +301,8 @@ func (s *Server) forward(ctx context.Context, acc *Account, body map[string]any,
 	// 模型清单：拉得到就钳 max_tokens、把 thinking_level 翻成上游认的路径。
 	s.ensureModelCatalog(acc)
 	applyModelCatalog(payload)
+	// 「关闭思考」在始终思考的模型上会吃 1210，改写成最低档（2026-12-22 吸收）。
+	downgradeDisabledThinking(payload)
 	if systemShape317() {
 		// 3.17.2 形态自己重建 system/messages/metadata，和 fingerprint 路径互斥：
 		// 上游要求版本头与提示词成套，混着来必吃 3012。

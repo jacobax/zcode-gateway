@@ -242,3 +242,90 @@ func TestReasoningEffortMapping(t *testing.T) {
 		t.Fatalf("level not translated to output_config: %#v", chat)
 	}
 }
+
+// downgradeDisabledThinking：始终思考的模型收到 thinking.type=disabled 时，
+// 上游 1210（2026-11-02 线上 GLM-5.3-Flash）。改写成「删 thinking + effort=low」。
+func TestDowngradeDisabledThinking(t *testing.T) {
+	resetCatalogForTest()
+	defer resetCatalogForTest()
+
+	// 1) 始终思考模型 + disabled → 删 thinking、写 low
+	payload := map[string]any{
+		"model": "GLM-5.3-Flash", "thinking": map[string]any{"type": "disabled"},
+	}
+	downgradeDisabledThinking(payload)
+	if _, exists := payload["thinking"]; exists {
+		t.Fatalf("thinking should be dropped: %#v", payload)
+	}
+	if out, ok := payload["output_config"].(map[string]any); !ok || out["effort"] != "low" {
+		t.Fatalf("effort low not set: %#v", payload)
+	}
+
+	// 2) GLM-5.4 同族
+	payload = map[string]any{"model": "GLM-5.4", "thinking": map[string]any{"type": "disabled"}}
+	downgradeDisabledThinking(payload)
+	if out, ok := payload["output_config"].(map[string]any); !ok || out["effort"] != "low" {
+		t.Fatalf("glm-5.4 should downgrade: %#v", payload)
+	}
+
+	// 3) 支持 none 档位的模型（catalog 有 none）不动
+	setCatalogForTest(map[string]*catalogModel{
+		"glm-5.2": {ID: "GLM-5.2", Reasoning: map[string][]catalogSet{
+			"none": {{Path: []string{"output_config", "effort"}, Value: "none"}},
+			"high": {{Path: []string{"output_config", "effort"}, Value: "high"}},
+		}},
+		"glm-5.3": {ID: "GLM-5.3", Reasoning: map[string][]catalogSet{
+			"low":  {{Path: []string{"output_config", "effort"}, Value: "low"}},
+			"high": {{Path: []string{"output_config", "effort"}, Value: "high"}},
+			"max":  {{Path: []string{"output_config", "effort"}, Value: "max"}},
+		}},
+	})
+	payload = map[string]any{"model": "GLM-5.2", "thinking": map[string]any{"type": "disabled"}}
+	downgradeDisabledThinking(payload)
+	if _, exists := payload["thinking"]; !exists {
+		t.Fatalf("glm-5.2 supports none, thinking must stay: %#v", payload)
+	}
+	if _, exists := payload["output_config"]; exists {
+		t.Fatalf("glm-5.2 must not get effort: %#v", payload)
+	}
+	// catalog 说 glm-5.3 只有 low/high/max → 始终思考（即便名字也在家族兜底里）
+	payload = map[string]any{"model": "GLM-5.3", "thinking": map[string]any{"type": "disabled"}}
+	downgradeDisabledThinking(payload)
+	if _, exists := payload["thinking"]; exists {
+		t.Fatalf("glm-5.3 catalog has no none, should downgrade: %#v", payload)
+	}
+
+	// 4) thinking=enabled 不动
+	payload = map[string]any{"model": "GLM-5.4", "thinking": map[string]any{"type": "enabled", "budget_tokens": 2048}}
+	downgradeDisabledThinking(payload)
+	if th, ok := payload["thinking"].(map[string]any); !ok || th["type"] != "enabled" {
+		t.Fatalf("enabled thinking must stay: %#v", payload)
+	}
+
+	// 5) 客户端自己带了 output_config 不覆盖
+	payload = map[string]any{
+		"model": "GLM-5.3-Flash", "thinking": map[string]any{"type": "disabled"},
+		"output_config": map[string]any{"effort": "max"},
+	}
+	downgradeDisabledThinking(payload)
+	if out := payload["output_config"].(map[string]any); out["effort"] != "max" {
+		t.Fatalf("client output_config must win: %#v", out)
+	}
+	if _, exists := payload["thinking"]; exists {
+		t.Fatalf("thinking should still be dropped: %#v", payload)
+	}
+
+	// 6) type=false 也算关闭
+	payload = map[string]any{"model": "GLM-5.3-Flash", "thinking": map[string]any{"type": false}}
+	downgradeDisabledThinking(payload)
+	if _, exists := payload["thinking"]; exists {
+		t.Fatalf("thinking.type=false should downgrade: %#v", payload)
+	}
+
+	// 7) 非 always-think 未知模型不动
+	payload = map[string]any{"model": "some-other-model", "thinking": map[string]any{"type": "disabled"}}
+	downgradeDisabledThinking(payload)
+	if _, exists := payload["thinking"]; !exists {
+		t.Fatalf("unknown model must be left alone: %#v", payload)
+	}
+}

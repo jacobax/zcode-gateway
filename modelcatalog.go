@@ -338,3 +338,51 @@ func reasoningLevelFromBody(body map[string]any) string {
 	}
 	return ""
 }
+
+// alwaysThinkModel 报告该模型是否「始终思考」——对 thinking.type=disabled 上游回
+// 1210「该模型始终思考，不支持关闭思考；请使用 low、high 或 max。」（2026-11-02
+// 线上日志：GLM-5.3-Flash 400）。判据来自 client/configs 的 reasoning.levels：
+// 没有 none/off 档位的就是始终思考；清单还没拉到时退回 GLM-5.3 / GLM-5.4 家族
+// （dsh-zcode-free 与 AutoZcoder 3.1.0 同款结论）。
+func alwaysThinkModel(name string) bool {
+	if m := catalogModelFor(name); m != nil && len(m.Reasoning) > 0 {
+		for level := range m.Reasoning {
+			if level == "none" || level == "off" || level == "disabled" {
+				return false
+			}
+		}
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(lower, "glm-5.3") || strings.HasPrefix(lower, "glm-5.4")
+}
+
+// downgradeDisabledThinking 把「关闭思考」改写成「最低档思考」：始终思考的模型
+// 没有关闭开关，原样转发只会吃 1210（客户端拿不到任何回答）。删掉 thinking、
+// 写 output_config.effort=low——与 thinking_level 走同一条实测生效的路径；
+// 客户端自己带了 output_config 就不覆盖。
+func downgradeDisabledThinking(payload map[string]any) {
+	thinking, ok := payload["thinking"].(map[string]any)
+	if !ok {
+		return
+	}
+	disabled := false
+	switch kind := thinking["type"].(type) {
+	case string:
+		kind = strings.ToLower(strings.TrimSpace(kind))
+		disabled = kind == "disabled" || kind == "off"
+	case bool:
+		disabled = !kind
+	}
+	if !disabled {
+		return
+	}
+	model, _ := payload["model"].(string)
+	if !alwaysThinkModel(model) {
+		return
+	}
+	delete(payload, "thinking")
+	if _, exists := payload["output_config"]; !exists {
+		payload["output_config"] = map[string]any{"effort": "low"}
+	}
+}
