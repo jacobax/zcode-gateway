@@ -156,7 +156,7 @@ func TestAnthropicToOpenAIResponse(t *testing.T) {
 
 func TestOpenAIStreamTranslation(t *testing.T) {
 	rec := httptest.NewRecorder()
-	stream := newOpenAIStream(rec, "GLM-5.3")
+	stream := newOpenAIStream(rec, "GLM-5.3", false)
 	lines := []string{
 		`event: message_start`,
 		// 实测上游：message_start 的 input_tokens 是 0，真值在 message_delta。
@@ -314,5 +314,63 @@ func TestOpenAIResponseFormatInstruction(t *testing.T) {
 	}
 	if _, exists := chat["system"]; exists {
 		t.Fatalf("text response_format should not add system: %#v", chat)
+	}
+}
+
+// stream_options.include_usage：OpenAI 规范——每个 chunk 带 usage 字段（汇总 chunk
+// 之外为 null），[DONE] 之前多发一个 choices=[]、带整段 usage 的汇总 chunk。
+func TestOpenAIStreamIncludeUsage(t *testing.T) {
+	rec := httptest.NewRecorder()
+	stream := newOpenAIStream(rec, "GLM-5.3", true)
+	lines := []string{
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":21}}}`,
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你"}}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":9,"output_tokens":4}}`,
+	}
+	for _, line := range lines {
+		stream.feed(line)
+	}
+	stream.done()
+
+	body := rec.Body.String()
+	// 每个 data chunk 都带 usage 字段（null）；汇总 chunk 带真实 usage 且 choices 为空。
+	chunks := strings.Split(strings.TrimSpace(body), "\n\n")
+	if len(chunks) < 4 || chunks[len(chunks)-1] != "data: [DONE]" {
+		t.Fatalf("unexpected stream layout:\n%s", body)
+	}
+	var last map[string]any
+	for i, chunk := range chunks[:len(chunks)-1] {
+		payload := strings.TrimPrefix(chunk, "data: ")
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+			t.Fatalf("chunk %d not json: %v\n%s", i, err, chunk)
+		}
+		if _, ok := parsed["usage"]; !ok {
+			t.Fatalf("chunk %d missing usage field: %s", i, chunk)
+		}
+		last = parsed
+	}
+	if choices, _ := last["choices"].([]any); len(choices) != 0 {
+		t.Fatalf("final chunk choices should be empty: %#v", last)
+	}
+	usage, _ := last["usage"].(map[string]any)
+	if usage == nil {
+		t.Fatalf("final chunk missing usage: %#v", last)
+	}
+	// prompt_tokens = input_tokens + cache_read（OpenAI 口径含缓存命中）。
+	if usage["prompt_tokens"] != float64(30) || usage["completion_tokens"] != float64(4) || usage["total_tokens"] != float64(34) {
+		t.Fatalf("usage numbers wrong: %#v", usage)
+	}
+	if details, _ := usage["prompt_tokens_details"].(map[string]any); details["cached_tokens"] != float64(21) {
+		t.Fatalf("cached_tokens wrong: %#v", usage)
+	}
+
+	// 开关关：不出现 usage 字段，也不多发汇总 chunk（回归保护）。
+	rec2 := httptest.NewRecorder()
+	plain := newOpenAIStream(rec2, "GLM-5.3", false)
+	plain.feed(lines[1])
+	plain.done()
+	if strings.Contains(rec2.Body.String(), `"usage"`) {
+		t.Fatalf("include_usage=false should not add usage: %s", rec2.Body.String())
 	}
 }

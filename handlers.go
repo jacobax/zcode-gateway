@@ -753,6 +753,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		model = "GLM-5.3-Flash"
 	}
+	// stream_options.include_usage：OpenAI 规范，流式时每个 chunk 带 usage:null、
+	// [DONE] 前多发一个 choices=[] 的汇总 chunk（AutoZcoder 3.1.0 的 OpenAI 兼容补齐）。
+	includeUsage := false
+	if options, ok := body["stream_options"].(map[string]any); ok {
+		includeUsage, _ = options["include_usage"].(bool)
+	}
 	clientReqBody := ""
 	if s.store.Settings().StoreBodies {
 		if data, err := json.Marshal(body); err == nil {
@@ -766,7 +772,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		sessionBody:   body,
 		clientReqBody: clientReqBody,
 		render: func(ctx context.Context, w http.ResponseWriter, resp *fhttp.Response, start time.Time) (Usage, streamTiming, int, string) {
-			return s.writeUpstreamOpenAI(ctx, w, resp, stream, model, start)
+			return s.writeUpstreamOpenAI(ctx, w, resp, stream, model, start, includeUsage)
 		},
 		writeError:    writeOpenAIError,
 		writeUpstream: writeOpenAIUpstreamError,

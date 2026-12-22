@@ -74,7 +74,7 @@ func TestStreamPathsHonourFirstTokenTimeout(t *testing.T) {
 			server.writeUpstream(ctx, w, resp, true, start)
 		}},
 		{"openai", func(ctx context.Context, w http.ResponseWriter, resp *fhttp.Response, start time.Time) {
-			server.writeUpstreamOpenAI(ctx, w, resp, true, "GLM-5.3", start)
+			server.writeUpstreamOpenAI(ctx, w, resp, true, "GLM-5.3", start, false)
 		}},
 		{"responses", func(ctx context.Context, w http.ResponseWriter, resp *fhttp.Response, start time.Time) {
 			server.writeUpstreamResponses(ctx, w, resp, true, "GLM-5.3", start)

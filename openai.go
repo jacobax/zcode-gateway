@@ -380,10 +380,6 @@ func anthropicToOpenAIResponse(data []byte, model string) ([]byte, Usage, error)
 		OutputTokens:    payload.Usage.OutputTokens,
 		CacheReadTokens: payload.Usage.CacheReadTokens,
 	}
-	// OpenAI 的 prompt_tokens 含缓存命中，cached_tokens 是它的子集；
-	// Anthropic 的 input_tokens 不含缓存，所以这里补上，否则全缓存命中
-	// 时客户端会看到 prompt_tokens=0。
-	promptTokens := usage.InputTokens + usage.CacheReadTokens
 	out := map[string]any{
 		"id":      firstNonEmpty(payload.ID, "chatcmpl-"+randomHex(12)),
 		"object":  "chat.completion",
@@ -394,15 +390,24 @@ func anthropicToOpenAIResponse(data []byte, model string) ([]byte, Usage, error)
 			"message":       message,
 			"finish_reason": openAIFinishReason(payload.StopReason, len(toolCalls) > 0),
 		}},
-		"usage": map[string]any{
-			"prompt_tokens":         promptTokens,
-			"completion_tokens":     usage.OutputTokens,
-			"total_tokens":          promptTokens + usage.OutputTokens,
-			"prompt_tokens_details": map[string]any{"cached_tokens": usage.CacheReadTokens},
-		},
+		"usage": openAIUsageMap(usage),
 	}
 	encoded, err := json.Marshal(out)
 	return encoded, usage, err
+}
+
+// openAIUsageMap 把内部 Usage 翻成 OpenAI 的 usage 对象（非流式响应与流式汇总
+// chunk 共用）。OpenAI 的 prompt_tokens 含缓存命中，cached_tokens 是它的子集；
+// Anthropic 的 input_tokens 不含缓存，所以这里补上，否则全缓存命中时客户端会
+// 看到 prompt_tokens=0。
+func openAIUsageMap(usage Usage) map[string]any {
+	promptTokens := usage.InputTokens + usage.CacheReadTokens
+	return map[string]any{
+		"prompt_tokens":         promptTokens,
+		"completion_tokens":     usage.OutputTokens,
+		"total_tokens":          promptTokens + usage.OutputTokens,
+		"prompt_tokens_details": map[string]any{"cached_tokens": usage.CacheReadTokens},
+	}
 }
 
 func openAIFinishReason(stopReason string, hasTools bool) string {
@@ -432,16 +437,20 @@ type openAIStream struct {
 	toolIdx  int
 	usage    Usage
 	finished bool
+	// includeUsage 对应 stream_options.include_usage：每个 chunk 带 usage:null，
+	// [DONE] 之前多发一个 choices=[] 的汇总 chunk（OpenAI 规范）。
+	includeUsage bool
 }
 
-func newOpenAIStream(w http.ResponseWriter, model string) *openAIStream {
+func newOpenAIStream(w http.ResponseWriter, model string, includeUsage bool) *openAIStream {
 	flusher, _ := w.(http.Flusher)
 	return &openAIStream{
-		w:       w,
-		flusher: flusher,
-		model:   model,
-		id:      "chatcmpl-" + randomHex(12),
-		created: time.Now().Unix(),
+		w:            w,
+		flusher:      flusher,
+		model:        model,
+		id:           "chatcmpl-" + randomHex(12),
+		created:      time.Now().Unix(),
+		includeUsage: includeUsage,
 	}
 }
 
@@ -461,10 +470,15 @@ func (s *openAIStream) chunk(delta map[string]any, finish any) {
 		s.started = true
 		delta["role"] = "assistant"
 	}
-	s.write(map[string]any{
+	payload := map[string]any{
 		"id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
 		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
-	})
+	}
+	if s.includeUsage {
+		// OpenAI 规范：include_usage 时每个 chunk 都带 usage 字段，汇总 chunk 之外为 null。
+		payload["usage"] = nil
+	}
+	s.write(payload)
 }
 
 // feed 处理一行 SSE，返回是否产生了内容 token（用于首 token 计时）。
@@ -576,6 +590,15 @@ func (s *openAIStream) done() {
 	if !s.finished {
 		s.chunk(map[string]any{}, "stop")
 	}
+	if s.includeUsage {
+		// OpenAI 规范：include_usage 时在 [DONE] 之前多发一个 choices 为空数组、
+		// 带整段 usage 的 chunk（其余 chunk 的 usage 是 null）。
+		s.write(map[string]any{
+			"id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
+			"choices": []any{},
+			"usage":   openAIUsageMap(s.usage),
+		})
+	}
 	_, _ = io.WriteString(s.w, "data: [DONE]\n\n")
 	if s.flusher != nil {
 		s.flusher.Flush()
@@ -583,7 +606,7 @@ func (s *openAIStream) done() {
 }
 
 // writeUpstreamOpenAI 是 relay 的渲染回调：把上游响应改写成 OpenAI 形状。
-func (s *Server) writeUpstreamOpenAI(ctx context.Context, w http.ResponseWriter, resp *fhttp.Response, stream bool, model string, start time.Time) (Usage, streamTiming, int, string) {
+func (s *Server) writeUpstreamOpenAI(ctx context.Context, w http.ResponseWriter, resp *fhttp.Response, stream bool, model string, start time.Time, includeUsage bool) (Usage, streamTiming, int, string) {
 	defer resp.Body.Close()
 	stop := closeBodyOnDone(ctx, resp.Body)
 	defer stop()
@@ -605,7 +628,7 @@ func (s *Server) writeUpstreamOpenAI(ctx context.Context, w http.ResponseWriter,
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	translator := newOpenAIStream(w, model)
+	translator := newOpenAIStream(w, model, includeUsage)
 	timing, total, preview := pumpSSE(ctx, resp.Body, start, "openai", func(line string) (bool, error) {
 		return translator.feed(line), nil
 	})
