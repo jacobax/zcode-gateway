@@ -48,8 +48,8 @@ type zcode317PromptSet struct {
 	// 只在 ZCODE_SYSTEM_SHAPE=400 时追加。
 	FinishingWork string `json:"finishingWork"`
 	MemoryNotes   string `json:"memoryNotes"`
-	PoweredBy               string   `json:"poweredBy"`
-	Environment             struct {
+	PoweredBy     string `json:"poweredBy"`
+	Environment   struct {
 		Heading        string `json:"heading"`
 		InvokedLine    string `json:"invokedLine"`
 		PlatformLabel  string `json:"platformLabel"`
