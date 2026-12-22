@@ -67,7 +67,7 @@ func parseBulkAccountFile(content string) ([]bulkCredential, error) {
 	var out []bulkCredential
 	for _, provider := range providers {
 		for _, entry := range file.Providers[provider] {
-			jwt := strings.TrimSpace(entry.Secret)
+			jwt := normalizeJWT(entry.Secret)
 			if !looksLikeJWT(jwt) {
 				continue
 			}
@@ -80,17 +80,41 @@ func parseBulkAccountFile(content string) ([]bulkCredential, error) {
 	return out, nil
 }
 
+// normalizeJWT 清掉粘贴带进来的包装：`Bearer ` 前缀、JSON 片段
+// （`apiKey": "eyJ…",`）、首尾引号/逗号/空白。
+//
+// 2026-12-22 线上事故：10 个号整段粘了 `apiKey": "eyJ…",`（268 字符），
+// looksLikeJWT 只查「三段、前两段非空」照样放行；结果 Authorization 头带垃圾，
+// 上游 401 空 body → refreshQuota 报 unexpected end of JSON input →
+// 面板上这些号 granted=0、没有 Start Plan。
+func normalizeJWT(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(strings.TrimPrefix(s, "Bearer "))
+	if i := strings.Index(s, "eyJ"); i > 0 {
+		s = s[i:]
+	}
+	// JWT 字符集（base64url + 点）以外的字符一律截掉
+	if i := strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' ||
+			r == '.' || r == '-' || r == '_')
+	}); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
 func parseJWTLines(content string) []bulkCredential {
 	var out []bulkCredential
 	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "Bearer "))
-		if line == "" || strings.HasPrefix(line, "#") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if !looksLikeJWT(line) {
+		jwt := normalizeJWT(trimmed)
+		if !looksLikeJWT(jwt) {
 			continue
 		}
-		out = append(out, bulkCredential{Provider: "zai", JWT: line})
+		out = append(out, bulkCredential{Provider: "zai", JWT: jwt})
 	}
 	return out
 }

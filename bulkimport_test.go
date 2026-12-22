@@ -54,6 +54,24 @@ func TestParseBulkImportJWTLines(t *testing.T) {
 	}
 }
 
+// 2026-12-22 线上：整段粘 `"apiKey": "eyJ…",` 的 JSON 片段，必须抠出干净 JWT。
+func TestParseBulkImportWrappedJSONLines(t *testing.T) {
+	j := testJWT("u-wrapped")
+	content := "  \"apiKey\": \"" + j + "\",\n\"" + j + "\",\n" + j + "\"\n"
+	creds, err := parseBulkImport(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(creds) != 3 {
+		t.Fatalf("expected 3 JWTs, got %d: %#v", len(creds), creds)
+	}
+	for i, c := range creds {
+		if c.JWT != j {
+			t.Fatalf("credential %d not normalized: %q", i, c.JWT)
+		}
+	}
+}
+
 func TestParseBulkImportErrors(t *testing.T) {
 	cases := []struct{ name, content string }{
 		{"空内容", "   \n\t "},
