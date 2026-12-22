@@ -119,6 +119,9 @@ zcode-claimer.timer（每小时 :17）──► 面板管理接口 ──► 上
 - `tool_choice` 上游会忽略，网关仍按规范映射，但别指望它强制调用。
 - 流式会把 Anthropic 的 `message_start`/`content_block_delta`/`message_delta`
   翻成 `chat.completion.chunk`，末尾补 `data: [DONE]`。
+- 流式支持 `stream_options.include_usage`：为 true 时每个 chunk 带 `usage` 字段
+  （汇总 chunk 之外为 null），`[DONE]` 前多发一个 `choices: []` + 整段 usage 的
+  汇总 chunk（OpenAI 规范；AutoZcoder 3.1.0 同款补齐）。缺省不带 usage。
 
 **responses**（`responses.go`）：
 
@@ -205,6 +208,14 @@ start-plan 不走这套：它不在客户端配置里，上游也不会给它下
 
 `output_config.effort` 直接写进请求体也能生效（`sanitizeForUpstream` 不删它）；
 客户端自己带了 `output_config` 时网关不覆盖。
+
+**「关闭思考」在始终思考的模型上会被拒**：`thinking: {"type":"disabled"}` 发给
+GLM-5.3-Flash / GLM-5.4 会吃 400 `[1210][该模型始终思考，不支持关闭思考；请使用
+low、high 或 max。]`（2026-11-02 线上日志 1 次）。`downgradeDisabledThinking`
+（modelcatalog.go）把这类请求改成「删掉 thinking + `output_config.effort=low`」——
+始终思考的判据是 client/configs 的 reasoning.levels 没有 none/off 档位，清单没
+拉到时退回 GLM-5.3 / GLM-5.4 家族名；客户端自带 output_config 时不覆盖。
+aws3 单号对照：改前 400 1210 → 改后 200 有 content。
 
 ## 领取退避
 
@@ -685,6 +696,27 @@ TLS）→ CONNECT → 对目标再做一次 TLS → 发 `GET /api/v1/client/conf
     回滚：删该行 → 3.17.2/4.0.0 默认（`/opt/zcode-gateway-backups/dropin-20261209-135719`）。
     注：池子里 5 个号是 **Start Plan 过期**（不可用），所以可用/总数 = 40/45 正常；
     这部分号的额度刷新报 `unexpected end of JSON input` 属预期，不是版本问题。
+
+    **2026-12-22 版本探测（4.2.0 / 4.2.1）**：官方 `/releases` 已到 4.2.1，magpie
+    0.1.81 说 zcode.z.ai 对 4.0.0 回 200 空包、改问 4.2.0。aws3 用真实有额度账号
+    单号交替（4.1.2 → 4.2.0 → 4.2.1 各 2 轮）**6/6 全 200 有 content**，流式正常；
+    4.1.2 仍被服务 → **不提前切**（4.2.x 正文与 4.0.0 一致，真要切只改
+    `ZCODE_APP_VERSION`）。
+
+33. **客户端 system 开场身份句是 Start Plan 停用的触发点**（2026-12-22 吸收，
+    magpie 0.1.87 #2783）。上游对「代理到非 ZCode 客户端」的账号回 405 code 3012
+    「Start Plan 因违规使用（例如将其代理到非 ZCode 客户端）已被停用」。magpie 的
+    24h 对照实验：客户端 system 的第一句点名非 ZCode 客户端（omp / pi / Codex CLI
+    三句逐字实测）即被停；去掉客户端名或换掉那一句就活着；同一句出现在中段或
+    scheme 里不触发。我们 400 形态把客户端 system 并入第三块，第一句会原样发出去。
+    处置：`neutralizeClientOpener`（zcode317.go）把命中的开场句换成
+    "You are a coding assistant."，其余逐字保留；覆盖 magpie 实测的三条 +
+    Claude Code / Agent SDK 三条（7sen1ot 收录）。**灰度开关
+    `ZCODE_NEUTRAL_CLIENT_OPENER=1`，默认关**——改的是模型读到的第一句，先灰度。
+    2026-12-22 生产 drop-in 已加该行 = 灰一轮（回滚：删该 env + restart）。
+    另：magpie 0.1.85 的「3012 suspended 后同机所有号 24h 停 Start Plan」没跟——
+    我们 11-27 实证 suspended 文案可能是版本头错配的假阳性，全池连坐会把假阳性
+    放大成 24h 全池停摆；维持单号 6h 冷却（见第 32 条）。
 
 ## 出口 IP 与风控
 
