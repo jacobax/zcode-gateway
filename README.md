@@ -168,7 +168,8 @@ go build -trimpath -ldflags="-s -w" -o zcode-gateway .
 | `ZCODE_PASSTHROUGH_BETA` | 空 | 设成 `1` 时把客户端的 `anthropic-beta` 整串透传（排查用）；默认只放行白名单（`mid-conversation-system`） |
 | `ZCODE_UPSTREAM` | 空 | 覆盖**模型转发端点**的整条 URL（端到端测试用它指向 httptest）；不影响额度/活动/OAuth |
 | `ZCODE_UPSTREAM_BASE` | `https://zcode.z.ai` | 额度/活动/OAuth 这一族接口的根地址，自建镜像时改它 |
-| `ZCODE_PROXY_URL_CLAIM` | 空 | 只给领取/活动用的出口（通常指向本地中继） |
+| `ZCODE_PROXY_URL_CLAIM` | 空 | 只给领取/活动用的出口（通常指向本地中继 `http://127.0.0.1:3129`；验证码求解必须同 IP） |
+| `ZCODE_PROXY_URL_PROVISION` | 空 | 只给 **Start Plan 发放**（`billing/balance` 的兜底版本）用的出口。上游按出口 IP 门控首次发放：直连/领取中继用久了会静默回空（`code 0` 但 `plans`/`balances` 为空），这里要填一个干净出口（如 `http://127.0.0.1:2081`）。不配时沿用调用方 doer（旧行为） |
 | `ZCODE_PROXY_URL_EGRESS` | 同 `CLAIM` | 模型流量可选出口；面板「网关出口」决定用不用 |
 | `ZCODE_POOL_TOPN` | `5` | 加权选号的短名单大小 |
 | `ZCODE_RETRY_WAIT_SEC` | `20` | 429 原地重试的总预算，0 表示不等待 |

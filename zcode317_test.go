@@ -308,3 +308,19 @@ func TestNeutralizeClientOpener(t *testing.T) {
 		t.Fatalf("字符串 system 未改写: %q", third[len(third)-80:])
 	}
 }
+
+// 2026-12-28：4.x 的日期按账号 SKU 时区算（gakiyukr 2.5.0-go M15 / magpie 0.1.78）。
+func TestDateForAccountUsesProfileTimezone(t *testing.T) {
+	now := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	acc := &Account{Profile: &DeviceProfile{Timezone: "Asia/Shanghai"}}
+	if got := dateForAccount(acc, now); got != "2026-12-28" {
+		t.Fatalf("Asia/Shanghai 应跨日为 2026-12-28，得到 %q", got)
+	}
+	if got := dateForAccount(&Account{}, now); got != "2026-12-27" {
+		t.Fatalf("无 profile 应回退本机时区，得到 %q", got)
+	}
+	bad := &Account{Profile: &DeviceProfile{Timezone: "Invalid/Zone"}}
+	if got := dateForAccount(bad, now); got != now.Format("2006-01-02") {
+		t.Fatalf("无效时区应回退本机时区，得到 %q", got)
+	}
+}

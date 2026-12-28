@@ -29,6 +29,11 @@ type Upstream struct {
 	// egress 是模型流量可选的出口：指向本地中继时，等价于把住宅代理池当网关出口。
 	egressClient   tls_client.HttpClient
 	egressProxyURL string
+	// provision 是 Start Plan 发放（balance 兜底版本）专用出口：上游按出口 IP
+	// 限流首次发放，直连和领取中继用久了都会静默回空（code 0, plans/balances 空），
+	// 需要单独一个干净出口。每次发放都新建连接（见 provisionDoer），因为代理
+	// 出口（CF worker）的 IP 是按连接分配的，复用 keep-alive 会钉死在同一个 IP。
+	provisionProxyURL string
 	// pacer 是进程级共享的发送节奏闸门，见 pacing.go。只作用于模型转发，
 	// 不影响 billing/quota/claim 这些后台调用。
 	pacer *pacer
@@ -115,6 +120,19 @@ func NewUpstream() (*Upstream, error) {
 		u.egressClient = egressClient
 		u.egressProxyURL = egressURL
 	}
+	// Start Plan 发放出口：只用于 balance 的兜底版本（quotaProvisionVersion）。
+	// 不配时沿用调用方 doer（旧行为，直连/领取中继拿不到套餐时会被静默回空）。
+	// 注册出口在 worker 侧（config.json register_proxy），领取出口见 CLAIM。
+	if raw := envOr("ZCODE_PROXY_URL_PROVISION", ""); raw != "" {
+		provisionURL, err := normalizeProxyURL(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := newTLSClient(provisionURL); err != nil {
+			return nil, err
+		}
+		u.provisionProxyURL = provisionURL
+	}
 	u.pacer = newPacer(envIntAllowZero("ZCODE_PACING_MIN_MS", 150),
 		envIntAllowZero("ZCODE_PACING_MAX_MS", 400))
 	return u, nil
@@ -142,6 +160,24 @@ func (u *Upstream) HasEgress() bool {
 // EgressProxyURL 是模型出口代理地址（空 = 未配置）。
 func (u *Upstream) EgressProxyURL() string {
 	return u.egressProxyURL
+}
+
+// HasProvisionProxy 表示是否给 Start Plan 发放配了独立出口。
+func (u *Upstream) HasProvisionProxy() bool {
+	return u.provisionProxyURL != ""
+}
+
+// ProvisionProxyURL 是 Start Plan 发放专用出口（空 = 未配置，沿用主出口）。
+func (u *Upstream) ProvisionProxyURL() string {
+	return u.provisionProxyURL
+}
+
+// Provision 返回 Start Plan 发放专用 doer；未配置时返回 nil，调用方回退原 doer。
+func (u *Upstream) Provision() HTTPDoer {
+	if u.provisionProxyURL == "" {
+		return nil
+	}
+	return provisionDoer{proxyURL: u.provisionProxyURL}
 }
 
 // claimDoers 按面板设置排出领取/活动调用的出口顺序：
@@ -199,6 +235,19 @@ func (d claimDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
 // Claim 返回领取/活动调用应使用的 HTTPDoer。
 func (u *Upstream) Claim() HTTPDoer {
 	return claimDoer{c: u.claimClient}
+}
+
+// provisionDoer 让 Start Plan 发放（balance 兜底版本）走独立出口；其余调用不受影响。
+// 每次 Do 新建一个 tls client：代理（CF worker）的出口 IP 按连接分配，复用
+// keep-alive 连接会一直钉在同一个 IP 上——一旦那个 IP 被上游限流，重试多少次都是空。
+type provisionDoer struct{ proxyURL string }
+
+func (d provisionDoer) Do(req *fhttp.Request) (*fhttp.Response, error) {
+	c, err := newTLSClient(d.proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return c.Do(req)
 }
 
 // RotateClaimProxy 让本地中继换一个出口 IP：GET <claimProxy>/rotate。

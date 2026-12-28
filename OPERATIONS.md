@@ -243,6 +243,28 @@ aws3 单号对照：改前 400 1210 → 改后 200 有 content。
 - 没发过套餐的号（`granted==0`）批量发放时用 `ZCODE_QUOTA_PROVISION_ROTATE_SEC`（默认 5s）
   轮换中继出口，避免 30s 节流把整批号拖成几十小时；即使轮换被节流也会用当前出口试一次。
 
+**2026-12-28 补记：发放按出口 IP 门控（静默空结果）**。同一天实测：同一个新号、同一版本
+4.2.1，aws1 直连和 3129 住宅中继都回 `{"code":0,"data":{"plans":[],"balances":[]}}`
+（不报错，只是空），换成干净出口（aws1 本机 `127.0.0.1:2081` sing-box CF worker）
+立刻建出 `zcode-v3-start-plan-0817`。所以 Start Plan 发放必须单独配出口
+（`ZCODE_PROXY_URL_PROVISION`）；不配时仍走旧行为（会被静默回空）。
+
+| 用途 | 配置位置 | 变量 / 值 |
+|---|---|---|
+| 注册（z.ai 注册 / 验证链接） | worker `config.json` | `register_proxy`（默认 `http://127.0.0.1:3129`，每次 rotate 住宅出口）；`ZAI_REGISTER_PROXY` 可固定出口 |
+| 领取/活动（claim + 验证码） | 网关 drop-in + claimer env | `ZCODE_PROXY_URL_CLAIM=http://127.0.0.1:3129`；`ZC_RELAY_ROTATE_URL` / `ZC_RELAY_PROXY_URL` 同 IP |
+| Start Plan 发放（balance 兜底） | 网关 drop-in | `ZCODE_PROXY_URL_PROVISION=http://127.0.0.1:2081`（干净出口） |
+| 模型流量（可选） | 网关 drop-in | `ZCODE_PROXY_URL_EGRESS`（默认同 CLAIM，面板「网关出口」控制） |
+
+发放尝试失败/仍为空时按账号 10 分钟节流打日志：
+`quota: <label> provisioning 版本 4.2.1 仍无套餐（provision=http://127.0.0.1:2081）`；
+启动日志会打印 `start-plan provision proxy: http://127.0.0.1:2081`。
+
+代理（CF worker）的出口 IP 是**按连接分配**的：复用 keep-alive 连接会一直钉在同一个 IP 上，
+一旦那个 IP 被上游限流就永远回空（2026-12-28 实测：网关连续 88 次尝试全空，curl 每次新建
+连接 ~50% 成功）。所以 `provisionDoer` 每次发放都新建一个 tls client（新连接 → 新出口 IP），
+配合额度刷新的周期性重试，未发到套餐的号会在几轮内陆续成功。
+
 新号导入后 `ZC_NEW_ACCOUNT_GRACE_HOURS`（默认 24h）内即使 `granted==0` 也不自动禁用，
 避免换池当天池子清零；`--scan` 也不再被 19-21 领取时段挡住。
 
@@ -702,6 +724,13 @@ TLS）→ CONNECT → 对目标再做一次 TLS → 发 `GET /api/v1/client/conf
     单号交替（4.1.2 → 4.2.0 → 4.2.1 各 2 轮）**6/6 全 200 有 content**，流式正常；
     4.1.2 仍被服务 → **不提前切**（4.2.x 正文与 4.0.0 一致，真要切只改
     `ZCODE_APP_VERSION`）。
+
+    **2026-12-28 复核（4.2.1 成三家默认，4.0.0 已被静默拒绝）**：gakiyukr 2.5.0-go /
+    TriDefender 4.9.4 / polybeta2 57a9ef5 都把客户端版本抬到 4.2.1；gakiyukr 实测
+    zcode.z.ai 对 4.0.0 回 200 空信封。我们生产 4.1.2 截至 12-28 仍正常（无空包/3012），
+    维持不提前切。**空信封现在按版本级拒绝处理**：`VersionRefused` 不换号、不记账号
+    失败，立刻回 502 并在文案里带当前 `appVersion`（`business.go`/`handlers.go`）。
+    另吸收 4.x 细节：meta turn 的日期按账号 SKU 时区计算（`dateForAccount`）。
 
 33. **客户端 system 开场身份句是 Start Plan 停用的触发点**（2026-12-22 吸收，
     magpie 0.1.87 #2783）。上游对「代理到非 ZCode 客户端」的账号回 405 code 3012

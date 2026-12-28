@@ -657,8 +657,11 @@ func (s *Server) tryBalanceWith(ctx context.Context, doer HTTPDoer, acc *Account
 	if provision == "" {
 		return resp, nil
 	}
-	retry, retryErr := s.balanceWithVersion(ctx, doer, acc, plan, provision)
+	pdoer := s.provisionDoer(doer)
+	retry, retryErr := s.balanceWithVersion(ctx, pdoer, acc, plan, provision)
 	if retryErr != nil || retry == nil {
+		logProvisionThrottled(acc, fmt.Sprintf("provisioning 版本 %s 请求失败: %v（%s）",
+			provision, retryErr, s.provisionEgressLabel()))
 		return resp, nil
 	}
 	if len(retry.Data.Plans) > 0 || len(retry.Data.Balances) > 0 {
@@ -666,7 +669,57 @@ func (s *Server) tryBalanceWith(ctx context.Context, doer HTTPDoer, acc *Account
 			acc.Label, appVersion, provision, len(retry.Data.Plans), len(retry.Data.Balances))
 		return retry, nil
 	}
+	logProvisionThrottled(acc, fmt.Sprintf("provisioning 版本 %s 仍无套餐（%s）",
+		provision, s.provisionEgressLabel()))
 	return resp, nil
+}
+
+// provisionDoer 选 Start Plan 发放用的出口：测试注入 > 独立发放出口 > 调用方 doer。
+func (s *Server) provisionDoer(fallback HTTPDoer) HTTPDoer {
+	if s.provisionClient != nil {
+		return s.provisionClient
+	}
+	if s.upstream != nil {
+		if p := s.upstream.Provision(); p != nil {
+			return p
+		}
+	}
+	return fallback
+}
+
+// provisionEgressLabel 给日志用：说清楚这次发放走的是哪个出口。
+func (s *Server) provisionEgressLabel() string {
+	if s.provisionClient != nil {
+		return "injected"
+	}
+	if s.upstream != nil && s.upstream.HasProvisionProxy() {
+		return "provision=" + proxyDisplay(s.upstream.ProvisionProxyURL())
+	}
+	return "主出口（未配 ZCODE_PROXY_URL_PROVISION）"
+}
+
+var (
+	provisionLogMu   sync.Mutex
+	provisionLogAt   = map[string]int64{}
+	provisionLogWait = 10 * time.Minute
+)
+
+// logProvisionThrottled 把「发放仍为空/失败」按账号节流写日志：额度刷新每轮都
+// 重试，不节流会刷满日志；但完全不打又会被「直连无套餐」掩盖。
+func logProvisionThrottled(acc *Account, msg string) {
+	now := time.Now().Unix()
+	key := acc.ID
+	if key == "" {
+		key = acc.Label
+	}
+	provisionLogMu.Lock()
+	if now-provisionLogAt[key] < int64(provisionLogWait.Seconds()) {
+		provisionLogMu.Unlock()
+		return
+	}
+	provisionLogAt[key] = now
+	provisionLogMu.Unlock()
+	log.Printf("quota: %s %s", acc.Label, msg)
 }
 
 // balanceWithVersion 是指定版本的 balance 读取。Query 与两个版本头必须同值：

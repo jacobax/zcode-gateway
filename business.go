@@ -77,10 +77,14 @@ func businessErrorVerdict(body []byte) (upstreamVerdict, bool) {
 	// 200 + {"code":0,"msg":"","logid":"..."}，没有任何业务形状、也没有报错。
 	// 当成成功会把空响应当正文交给客户端——流式表现就是
 	// 「Anthropic stream ended without a stop reason」（magpie plugins#1639）。
-	// 这里判成上游异常：换号重试，全池耗尽时由 businessErrorStatus 回 502，
-	// 让失败可见，而不是假装成功。
+	// 判成版本级拒绝（VersionRefused）：不换号、不记账号失败，立刻回 502 并在
+	// 文案里带当前客户端版本，让排障一眼看到要核对 ZCODE_APP_VERSION。
 	if emptyEnvelope(probe) {
-		return upstreamVerdict{Retry: true, Reason: "上游空包（本次未服务）"}, true
+		return upstreamVerdict{
+			Retry:          true,
+			VersionRefused: true,
+			Reason:         "上游空包（客户端版本 " + appVersion + " 可能已停止服务）",
+		}, true
 	}
 	if env.Code == 0 || env.Code == 200 {
 		return upstreamVerdict{}, false

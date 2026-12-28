@@ -104,6 +104,9 @@ func main() {
 	if claimProxy := upstream.ClaimProxyURL(); claimProxy != "" {
 		log.Printf("claim/activity proxy: %s", proxyDisplay(claimProxy))
 	}
+	if provisionProxy := upstream.ProvisionProxyURL(); provisionProxy != "" {
+		log.Printf("start-plan provision proxy: %s", proxyDisplay(provisionProxy))
+	}
 	// 启动就先把活动客户端版本刷出来，别等第一次领取才发现版本过旧。
 	// 异步执行，拉不到也不影响启动（回落 claimVersionFloor）。
 	ensureClaimVersion()

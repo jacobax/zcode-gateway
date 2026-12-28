@@ -29,6 +29,15 @@ func TestEmptyEnvelopeIsFailure(t *testing.T) {
 	if got := businessErrorStatus([]byte(`{"code":0,"msg":"","logid":"x"}`)); got != 502 {
 		t.Fatalf("空包应映射 502，得到 %d", got)
 	}
+	// 空包是客户端版本级拒绝（gakiyukr/zcode2api-plus 2.5.0-go M15）：调用方据此
+	// 停止换号、不记账号失败，并回带当前版本的提示。
+	v, ok := businessErrorVerdict([]byte(`{"code":0,"msg":"","logid":"x"}`))
+	if !ok || !v.VersionRefused || !v.Retry {
+		t.Fatalf("空包应判 VersionRefused+Retry，得到 ok=%v verdict=%+v", ok, v)
+	}
+	if v.Risk || v.Disable || v.Cooldown != 0 || v.ModelScoped {
+		t.Fatalf("空包不应伤账号，得到 %+v", v)
+	}
 }
 
 // 上游用 HTTP 200 承载业务失败，必须识别出来——否则会把错误 JSON 渲染给客户端、

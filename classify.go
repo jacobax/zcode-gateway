@@ -29,6 +29,11 @@ type upstreamVerdict struct {
 	// 与账号无关，记 strike 只会把一次 WAF 抖动摊成整池冷却；换出口或换号
 	// 可以继续，但不动账号状态。
 	InfraBlock bool
+	// VersionRefused 表示上游回了「静默空信封」（HTTP 200 + code 0 但没有任何
+	// 业务形状）。这是客户端版本/形态级拒绝，不是账号问题：换号只会把整池
+	// 逐个试一遍并刷 LastError。命中后立刻失败并报当前版本（gakiyukr/zcode2api-plus
+	// 2.5.0-go 2026-12-27 M15 IsRefusedEnvelope：不记账号失败、不换号）。
+	VersionRefused bool
 	// Suspended 表示账号被上游判定封停（"account has been suspended for
 	// misusing the Start Plan" / "blocked due to unusual activity"）。
 	// 与 Risk 的区别是语义：Risk 是抖动、冷却后还能试；Suspended 是账号级

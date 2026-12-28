@@ -167,6 +167,19 @@ func versionAtLeast(v string, major, minor, patch int) bool {
 	return true
 }
 
+// dateForAccount 取账号 SKU 时区的当天日期（YYYY-MM-DD）；没有 profile 或时区
+// 无效时回退本机时区。
+func dateForAccount(acc *Account, now time.Time) string {
+	if acc != nil && acc.Profile != nil {
+		if tz := strings.TrimSpace(acc.Profile.Timezone); tz != "" {
+			if loc, err := time.LoadLocation(tz); err == nil {
+				return now.In(loc).Format("2006-01-02")
+			}
+		}
+	}
+	return now.Format("2006-01-02")
+}
+
 // dressSystem317 按官方 3.17.2 形态重建 system / messages / metadata。
 // 不幂等：同一 body 只能调用一次（会重复追加日期前缀）。
 func dressSystem317(payload map[string]any, acc *Account, sessionID string) {
@@ -209,8 +222,10 @@ func dressSystem317(payload map[string]any, acc *Account, sessionID string) {
 		cached("\n\n" + strings.Join(dynamic, "\n\n")),
 	}
 
-	// 官方把当天日期放在首个 user turn，而不是 system 里。
-	dateLine := strings.ReplaceAll(p.Context.CurrentDateLine, "{date}", time.Now().Format("2006-01-02"))
+	// 官方把当天日期放在首个 user turn，而不是 system 里；日期按账号 SKU 的
+	// 时区算（gakiyukr/zcode2api-plus 2.5.0-go M15 / magpie 0.1.78：4.x 的 meta
+	// turn 日期跟设备时区走，不是服务器时区）。
+	dateLine := strings.ReplaceAll(p.Context.CurrentDateLine, "{date}", dateForAccount(acc, time.Now()))
 	prefix := map[string]any{
 		"role": "user",
 		"content": []any{map[string]any{

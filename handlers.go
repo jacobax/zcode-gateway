@@ -39,6 +39,8 @@ type Server struct {
 	claim          *claimJob
 	// quotaClient 是测试注入点：nil 表示走 upstream，生产恒为 nil。
 	quotaClient HTTPDoer
+	// provisionClient 是测试注入点：nil 表示走 upstream 的发放出口，生产恒为 nil。
+	provisionClient HTTPDoer
 	// lastEgressRotate 是上一次成功轮换出口的 unix 秒，用于节流见 rotateEgress。
 	lastEgressRotate atomic.Int64
 }
@@ -440,13 +442,15 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		// 明文 token 只在 /api/settings/token 单独回显，页面平时拿掩码。
 		settings.ProxyToken = ""
 		writeJSON(w, 200, map[string]any{
-			"settings":         settings,
-			"passwordSource":   s.passwordSource(),
-			"proxyTokenMask":   maskToken(real),
-			"proxyTokenSet":    real != "",
-			"egressAvailable":  s.upstream.HasEgress(),
-			"claimSolverReady": captchaSolverDir() != "",
-			"egressProxy":      proxyDisplay(s.upstream.EgressProxyURL()),
+			"settings":           settings,
+			"passwordSource":     s.passwordSource(),
+			"proxyTokenMask":     maskToken(real),
+			"proxyTokenSet":      real != "",
+			"egressAvailable":    s.upstream.HasEgress(),
+			"claimSolverReady":   captchaSolverDir() != "",
+			"egressProxy":        proxyDisplay(s.upstream.EgressProxyURL()),
+			"provisionAvailable": s.upstream.HasProvisionProxy(),
+			"provisionProxy":     proxyDisplay(s.upstream.ProvisionProxyURL()),
 			"server": ServerInfo{
 				Version: s.version, BuildVersion: buildVersion, BaseURL: s.baseURL, Fingerprint: settings.Fingerprint,
 				QuotaSeconds: settings.QuotaIntervalSec, DataDir: s.store.dir,
@@ -806,6 +810,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, opts relayOptions
 	maxRiskSwitches := envInt("ZCODE_RISK_MAX_SWITCHES", 3)
 	riskSwitches := 0
 	shapeReject := false
+	versionRefused := false
 	riskCapped := false
 	// 兜底出口自己失败（拨号/TLS/中继抖动）与账号无关。把它记到账号账上会
 	// 把一次中继抖动摊成整池冷却——2026-11-22 实证：只跑 2 个并发，1 分钟内
@@ -885,6 +890,11 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, opts relayOptions
 			//   账号风控 = 单号问题，换号是对的；但也要设上限，否则一个坏
 			//     客户端请求仍能逐个毒化全池。
 			if verdict.Retry {
+				if verdict.VersionRefused {
+					// 空信封是版本级拒绝：换号只会把整池逐个刷一遍 LastError。
+					versionRefused = true
+					return
+				}
 				if verdict.Risk && isClientShapeReject(lastBody) {
 					shapeReject = true
 					return
@@ -900,6 +910,12 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, opts relayOptions
 				s.applyVerdict(acc, verdict, opts.model)
 			}
 		}()
+		if versionRefused {
+			opts.writeError(w, 502,
+				fmt.Sprintf("上游空包：当前客户端版本 %s 可能已被上游停止服务（不换号、不记账号失败）。"+
+					"先核对 ZCODE_APP_VERSION 是否为官方仍在服务的版本，再重试。", appVersion))
+			return
+		}
 		if shapeReject {
 			opts.writeError(w, 400,
 				"上游拒绝当前请求形态（client not supported）：疑似 system/提示词形态或客户端版本不匹配。"+

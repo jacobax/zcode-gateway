@@ -290,3 +290,66 @@ func TestTryBalanceProvisionsWithClaimVersion(t *testing.T) {
 		t.Fatalf("expected one primary + one provisioning call, got %v", doer.versions)
 	}
 }
+
+// 2026-12-28：上游对 Start Plan 发放按出口 IP 门控——直连/领取中继会被静默回空，
+// 干净出口才建 plan。配了 ZCODE_PROXY_URL_PROVISION 时，4.2.x 兜底必须走发放出口，
+// 模型版本的读取仍走原 doer。
+func TestTryBalanceProvisionUsesProvisionEgress(t *testing.T) {
+	t.Setenv("ZCODE_QUOTA_PROVISION", "1")
+	t.Setenv("ZCODE_QUOTA_MIN_VERSION", "4.2.0")
+	server, store := newQuotaTestServer(t)
+
+	oldNext := claimVersionNextAt.Load()
+	oldVal := claimAppVersion()
+	oldSource, _ := claimVersionSource.Load().(string)
+	claimVersionNextAt.Store(1 << 62)
+	claimVersionValue.Store("4.2.0")
+	claimVersionSource.Store("releases")
+	defer func() {
+		claimVersionNextAt.Store(oldNext)
+		claimVersionValue.Store(oldVal)
+		claimVersionSource.Store(oldSource)
+	}()
+
+	primary := &versionedQuotaDoer{}
+	provision := &versionedQuotaDoer{}
+	server.quotaClient = primary
+	server.provisionClient = provision
+
+	resp, err := server.tryBalance(context.Background(), store.GetAccount("acc1"), nil)
+	if err != nil {
+		t.Fatalf("tryBalance: %v", err)
+	}
+	if len(resp.Data.Plans) != 1 || resp.Data.Plans[0].PlanID != "zcode-v3-start-plan-0817" {
+		t.Fatalf("provisioning result not used: %#v", resp.Data)
+	}
+	if len(primary.versions) != 1 || primary.versions[0] != appVersion {
+		t.Fatalf("primary egress should only see app version %s, got %v", appVersion, primary.versions)
+	}
+	if len(provision.versions) != 1 || provision.versions[0] != "4.2.0" {
+		t.Fatalf("provision egress should see only 4.2.0, got %v", provision.versions)
+	}
+}
+
+func TestNewUpstreamProvisionProxyEnv(t *testing.T) {
+	t.Setenv("ZCODE_PROXY_URL_PROVISION", "127.0.0.1:2081")
+	u, err := NewUpstream()
+	if err != nil {
+		t.Fatalf("NewUpstream: %v", err)
+	}
+	if !u.HasProvisionProxy() || u.ProvisionProxyURL() != "http://127.0.0.1:2081" {
+		t.Fatalf("provision proxy not parsed: has=%v url=%q", u.HasProvisionProxy(), u.ProvisionProxyURL())
+	}
+	if u.Provision() == nil {
+		t.Fatal("Provision() should return a doer when configured")
+	}
+
+	t.Setenv("ZCODE_PROXY_URL_PROVISION", "")
+	u2, err := NewUpstream()
+	if err != nil {
+		t.Fatalf("NewUpstream without provision: %v", err)
+	}
+	if u2.HasProvisionProxy() || u2.Provision() != nil {
+		t.Fatal("Provision() must be nil when ZCODE_PROXY_URL_PROVISION is unset")
+	}
+}

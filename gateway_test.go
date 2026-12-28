@@ -548,6 +548,66 @@ func TestBusinessErrorStatusOnPoolExhausted(t *testing.T) {
 		t.Fatalf("upstream message should be preserved: %s", rec.Body.String())
 	}
 }
+
+// 2026-12-28（gakiyukr/zcode2api-plus 2.5.0-go M15）：空信封是客户端版本级拒绝，
+// 不换号、不记账号失败；第一次拿到空包就回 502，并在文案里带当前客户端版本。
+func TestEmptyEnvelopeStopsWithoutSwitching(t *testing.T) {
+	dir, err := os.MkdirTemp("", "zcg-empty-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+		_ = os.RemoveAll(dir)
+	})
+	store.accounts = nil
+	store.settings.ProxyToken = ""
+	for _, id := range []string{"empty-1", "empty-2"} {
+		acc := &Account{
+			ID: id, Label: id, Provider: "zai", Mode: "start-plan",
+			User: UserInfo{ID: id}, Enabled: true, CreatedAt: 1,
+			ZcodeJWT: "fake-token", Models: map[string]*UsageTotals{},
+			Quota: Quota{Granted: 1000, Remaining: 1000},
+		}
+		if err := store.AddAccount(acc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"","logid":"20261228empty"}`))
+	}))
+	t.Cleanup(upstream.Close)
+	t.Setenv("ZCODE_UPSTREAM", upstream.URL+"/v1/messages")
+	t.Setenv("ZCODE_RETRY_WAIT_SEC", "0")
+	server := NewServer(store, mustUpstream(t), "http://test")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"GLM-5.3-Flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	server.handleMessages(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("空包应回 502，得到 %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), appVersion) || !strings.Contains(rec.Body.String(), "空包") {
+		t.Fatalf("错误文案应带当前客户端版本 %s：%s", appVersion, rec.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("空包不应换号重试，upstream 被调用 %d 次", calls)
+	}
+	for _, id := range []string{"empty-1", "empty-2"} {
+		if acc := store.GetAccount(id); acc != nil && acc.LastError != "" {
+			t.Fatalf("空包不应记账号失败（%s LastError=%q）", id, acc.LastError)
+		}
+	}
+}
 func TestRateLimitFreezesAfterThreeConsecutiveFailures(t *testing.T) {
 	dir, err := os.MkdirTemp("", "zcg-rate-test-")
 	if err != nil {
