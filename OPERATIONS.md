@@ -254,7 +254,7 @@ aws3 单号对照：改前 400 1210 → 改后 200 有 content。
 | 注册（z.ai 注册 / 验证链接） | worker `config.json` | `register_proxy`（默认 `http://127.0.0.1:3129`，每次 rotate 住宅出口）；`ZAI_REGISTER_PROXY` 可固定出口 |
 | 领取/活动（claim + 验证码） | 网关 drop-in + claimer env | `ZCODE_PROXY_URL_CLAIM=http://127.0.0.1:3129`；`ZC_RELAY_ROTATE_URL` / `ZC_RELAY_PROXY_URL` 同 IP |
 | Start Plan 发放（balance 兜底） | 网关 drop-in | `ZCODE_PROXY_URL_PROVISION=http://127.0.0.1:2081`（干净出口） |
-| 模型流量（可选） | 网关 drop-in | `ZCODE_PROXY_URL_EGRESS`（默认同 CLAIM，面板「网关出口」控制） |
+| 模型流量（可选/兜底） | 网关 drop-in | `ZCODE_PROXY_URL_EGRESS=http://127.0.0.1:2081`（生产已配：主用直连，被风控/限流时走 CF worker 兜底；面板「网关出口」= fallback） |
 
 发放尝试失败/仍为空时按账号 10 分钟节流打日志：
 `quota: <label> provisioning 版本 4.2.1 仍无套餐（provision=http://127.0.0.1:2081）`；
@@ -943,7 +943,7 @@ TLS）→ CONNECT → 对目标再做一次 TLS → 发 `GET /api/v1/client/conf
   给「VPS 的 IP 被盯上」留一条退路。
 - 面板「设置 → 网关出口」三档：`direct`（默认）/ `fallback` / `always`；
   「兜底前先换出口 IP」打开时先调中继 `/rotate`。
-- 出口地址取 `ZCODE_PROXY_URL_EGRESS`，没配就复用 `ZCODE_PROXY_URL_CLAIM`。
+- 出口地址取 `ZCODE_PROXY_URL_EGRESS`，没配就复用 `ZCODE_PROXY_URL_CLAIM`（生产 drop-in 已设 `ZCODE_PROXY_URL_EGRESS=http://127.0.0.1:2081`，模型兜底走 CF worker）。
 - **领取出口四档**（面板同一张卡片）：`direct` 仅直连 / `direct_fallback` 直连优先、失败回退代理 /
   `proxy` 仅代理 / `proxy_fallback` 代理优先、失败回退直连。回退只在**传输层失败**时触发，
   拿到响应就不再重试，避免把一次领取提交两次。
