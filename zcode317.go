@@ -70,21 +70,19 @@ func init() {
 		return
 	}
 	zcode317Prompts = &parsed
-	// 317 形态自带版本号：没显式指定 ZCODE_APP_VERSION 时一起切到 3.17.2，
+	// 形态自带版本号：没显式指定 ZCODE_APP_VERSION 时用形态默认（见 shapeDefaultAppVersion），
 	// 否则版本头和提示词会错配（实测两个方向都吃 3012）。
 	if systemShape317() && os.Getenv("ZCODE_APP_VERSION") == "" {
-		if systemShape400() {
-			appVersion = "4.0.0"
-		} else {
-			appVersion = "3.17.2"
+		if v := shapeDefaultAppVersion(os.Getenv("ZCODE_SYSTEM_SHAPE")); v != "" {
+			appVersion = v
 		}
 	}
-	// 正文锁只对「有对应正文」的版本成立（我们手上有 3.17.2 与 3.19.1）。
-	// 显式抬到更高的版本（例如官方已到 4.0.0）时提醒：正文可能又变了，
-	// 不改正文直接发就是 3012 "suspended for misusing the Start Plan"。
-	if systemShape317() && versionAtLeast(appVersion, 4, 0, 0) {
-		log.Printf("警告：ZCODE_APP_VERSION=%s 高于我们取证过的 3.19.1，正文锁未覆盖——"+
-			"若出现 3012/405 suspended，先核对官方该版本的 Desktop Context 文本", appVersion)
+	// 正文锁的取证版本：3.x 段是 3.17.2 / 3.19.1；4.x 段 4.0.0 / 4.1.2 / 4.2.1 的正文
+	// 已逐字复核相同（12-08 复核 4.1.2、12-28 复核 4.2.1）。更高的版本（4.2.2+）才提醒：
+	// 正文可能又变了，不改正文直接发就是 3012 "suspended for misusing the Start Plan"。
+	if systemShape317() && versionAtLeast(appVersion, 4, 2, 2) {
+		log.Printf("警告：ZCODE_APP_VERSION=%s 高于已复核正文的 4.2.1——"+
+			"若出现 3012/405 suspended，先核对官方该版本的提示词文本", appVersion)
 	}
 	// 2026-11-27 生产实测：同一个号在 3.19.1 头下稳定 1005（额度耗尽），
 	// 改回 3.17.2 立刻 200，交替四轮 100% 复现（aws3 真实账号）。也就是说
@@ -106,6 +104,30 @@ func systemShape317() bool {
 // systemShape400 表示按 4.0.0 形态组装（多两段：Finishing work / Memory）。
 func systemShape400() bool {
 	return strings.TrimSpace(os.Getenv("ZCODE_SYSTEM_SHAPE")) == "400"
+}
+
+// shape400DefaultAppVersion 是 ZCODE_SYSTEM_SHAPE=400 且未显式指定 ZCODE_APP_VERSION
+// 时用的版本。
+//
+// 2027-01-01 aws3 实测（真实 Start Plan 号，400 形态）：4.0.0 → 两个模型都回 200
+// 空信封（网关判 VersionRefused → 502「当前客户端版本 4.0.0 可能已被上游停止服务」）；
+// 4.1.2 → 200 有 content。证据源：gakiyukr/zcode2api-plus 2.5.0-go（12-27：zcode.z.ai
+// 已对 4.0.0 回空信封静默拒绝）+ 10router #242（12-25：UA 版本 <= 4.0.99 空信封软拒，
+// >= 4.1.0 才放行）。4.1.2 是 2026-12-09 起生产在跑的版本，取它当默认。
+const shape400DefaultAppVersion = "4.1.2"
+
+const shape317DefaultAppVersion = "3.17.2"
+
+// shapeDefaultAppVersion 是形态自带的版本号；未设 ZCODE_APP_VERSION 时用它，
+// 否则版本头和提示词会错配（实测两个方向都吃 3012）。未知形态返回空串。
+func shapeDefaultAppVersion(shape string) string {
+	switch strings.TrimSpace(shape) {
+	case "400":
+		return shape400DefaultAppVersion
+	case "317":
+		return shape317DefaultAppVersion
+	}
+	return ""
 }
 
 // interactiveViews3172 是 3.17.2 形态里 Desktop Context 的第一条 bullet。

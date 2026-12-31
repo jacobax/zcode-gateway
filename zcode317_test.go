@@ -143,6 +143,28 @@ func TestSystemShape317Switch(t *testing.T) {
 	}
 }
 
+// 400 形态的默认版本：4.0.0 已被上游静默拒绝（2027-01-01 aws3 实测：两个模型都回 200 空信封，
+// 网关判 VersionRefused → 502），默认改为生产在跑、aws3 复验 200 有 content 的 4.1.2。
+func TestShapeDefaultAppVersion(t *testing.T) {
+	cases := map[string]string{
+		"400":   "4.1.2",
+		" 400 ": "4.1.2",
+		"317":   "3.17.2",
+		"3":     "",
+		"":      "",
+		"500":   "",
+	}
+	for shape, want := range cases {
+		if got := shapeDefaultAppVersion(shape); got != want {
+			t.Fatalf("shapeDefaultAppVersion(%q) = %q, want %q", shape, got, want)
+		}
+	}
+	// 必须 ≥ 4.1.0：<=4.0.99 上游回空信封软拒（10router #242 / gakiyukr 2.5.0-go）。
+	if !versionAtLeast(shape400DefaultAppVersion, 4, 1, 0) {
+		t.Fatalf("400 形态默认版本 %s 低于 4.1.0", shape400DefaultAppVersion)
+	}
+}
+
 // dressSystem317 要复刻官方形态：恰好三块 system、日期 reminder 前置、
 // cache_control 只留三块 system + 最后一条消息末块、调用方 system 并入第三块。
 func TestDressSystem317(t *testing.T) {
