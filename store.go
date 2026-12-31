@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -776,11 +777,37 @@ func desktopKeys() [][]byte {
 	return keys
 }
 
-func decryptDesktop(value string, keys [][]byte) (string, error) {
+// decryptDesktop 解 ZCode 桌面端的两种凭据格式：
+//   - enc:v1:<iv>.<tag>.<data>：旧版，密钥由 desktopKeys() 派生；
+//   - enc:v2:<os|env>:<fingerprint>:<iv>.<tag>.<data>：4.2.x 起的新版。
+//     os 源的密钥在系统凭据管理器里（Windows：<sha256(凭据文件绝对路径)>.
+//     "ZCode Credential Encryption"）；env 源来自 ZCODE_CREDENTIAL_SECRET。
+//
+// 解不了必须报错，绝不能把密文原样当 JWT 存进账号（否则所有请求 401、面板显示无套餐）。
+func decryptDesktop(value string, keys [][]byte, credentialPath string) (string, error) {
+	if strings.HasPrefix(value, "enc:v2:") {
+		return decryptDesktopV2(value, credentialPath)
+	}
 	if !strings.HasPrefix(value, "enc:v1:") {
 		return value, nil
 	}
-	parts := strings.Split(strings.TrimPrefix(value, "enc:v1:"), ".")
+	payload := strings.TrimPrefix(value, "enc:v1:")
+	var lastErr error
+	for _, key := range keys {
+		plain, err := decryptDesktopPayload(payload, key)
+		if err == nil {
+			return plain, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("invalid desktop ciphertext")
+	}
+	return "", lastErr
+}
+
+func decryptDesktopPayload(payload string, key []byte) (string, error) {
+	parts := strings.Split(payload, ".")
 	if len(parts) != 3 {
 		return "", errors.New("invalid desktop ciphertext")
 	}
@@ -796,26 +823,63 @@ func decryptDesktop(value string, keys [][]byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var lastErr error
-	for _, key := range keys {
-		block, err := aes.NewCipher(key)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		gcm, err := cipher.NewGCM(block)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		sealed := append(append([]byte{}, data...), tag...)
-		plain, err := gcm.Open(nil, iv, sealed, nil)
-		if err == nil {
-			return string(plain), nil
-		}
-		lastErr = err
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
 	}
-	return "", lastErr
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	sealed := append(append([]byte{}, data...), tag...)
+	plain, err := gcm.Open(nil, iv, sealed, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func decryptDesktopV2(value, credentialPath string) (string, error) {
+	parts := strings.SplitN(strings.TrimPrefix(value, "enc:v2:"), ":", 3)
+	if len(parts) != 3 {
+		return "", errors.New("invalid desktop v2 ciphertext")
+	}
+	source, fingerprint, payload := parts[0], parts[1], parts[2]
+	var key []byte
+	switch source {
+	case "os":
+		if runtime.GOOS != "windows" {
+			return "", errors.New("桌面端凭据是 enc:v2:os 格式：密钥在导入机器的系统凭据管理器里，当前主机无法解密；请在原 Windows 机器上用网关导入，或导出明文 JWT 后批量导入")
+		}
+		k, err := readWindowsCredential(credentialPath)
+		if err != nil {
+			return "", err
+		}
+		key = k
+	case "env":
+		secret := os.Getenv("ZCODE_CREDENTIAL_SECRET")
+		if secret == "" {
+			if file := strings.TrimSpace(os.Getenv("ZCODE_CREDENTIAL_SECRET_FILE")); file != "" {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					return "", fmt.Errorf("读取 ZCODE_CREDENTIAL_SECRET_FILE 失败: %w", err)
+				}
+				secret = string(data)
+			}
+		}
+		if secret == "" {
+			return "", errors.New("桌面端凭据是 enc:v2:env 格式，需要设置 ZCODE_CREDENTIAL_SECRET 或 ZCODE_CREDENTIAL_SECRET_FILE")
+		}
+		sum := sha256.Sum256([]byte(secret))
+		key = sum[:]
+	default:
+		return "", fmt.Errorf("不支持的桌面端凭据加密来源: %s", source)
+	}
+	sum := sha256.Sum256(key)
+	if hex.EncodeToString(sum[:])[:24] != fingerprint {
+		return "", errors.New("桌面端凭据指纹不匹配：系统凭据管理器里的密钥不对，或凭据文件不是这台机器生成的")
+	}
+	return decryptDesktopPayload(payload, key)
 }
 
 // desktopCredentialsPath 是 ZCode 桌面端存放登录凭据的位置，导入账号时读它。
@@ -846,11 +910,14 @@ func (s *Store) ImportDesktop() error {
 		if !ok {
 			return "", os.ErrNotExist
 		}
-		return decryptDesktop(value, keys)
+		return decryptDesktop(value, keys, path)
 	}
 	zcodeJWT, err := decryptAny("zcodejwttoken")
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(zcodeJWT, "enc:") || !looksLikeJWT(zcodeJWT) {
+		return errors.New("桌面端凭据解密失败：zcodejwttoken 仍是密文或不是合法 JWT；请在当前 Windows 用户下运行网关，或设置 ZCODE_CREDENTIAL_SECRET")
 	}
 	accessToken, _ := decryptAny("oauth:zai:access_token")
 	userInfoRaw, _ := decryptAny("oauth:zai:user_info")
@@ -888,7 +955,7 @@ func (s *Store) ImportDesktop() error {
 		if json.Unmarshal([]byte(decodedName), &meta) != nil || len(meta) < 6 {
 			continue
 		}
-		plain, err := decryptDesktop(value, keys)
+		plain, err := decryptDesktop(value, keys, path)
 		if err != nil {
 			continue
 		}

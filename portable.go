@@ -212,6 +212,12 @@ func (s *Server) handleRestoreAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err.Error())
 		return
 	}
+	for _, item := range payload.Accounts {
+		if hasEncryptedCredential(item) {
+			writeError(w, 400, "备份里的账号凭据仍是桌面端密文（enc:v2:os/enc:...），网关无法解密；请在原机器解密后导出明文 JWT，或用面板「批量导入」粘贴 JWT")
+			return
+		}
+	}
 	imported, skipped, invalid := 0, 0, 0
 	for _, item := range payload.Accounts {
 		provider := strings.TrimSpace(item.Provider)
@@ -256,4 +262,16 @@ func (s *Server) handleRestoreAccounts(w http.ResponseWriter, r *http.Request) {
 		"imported": imported, "skipped": skipped, "invalid": invalid,
 		"items": s.store.Summaries(),
 	})
+}
+
+// hasEncryptedCredential 识别「凭据仍是密文」的备份条目：桌面端的 enc:v2:os
+// 和网关自己的 enc:v1 都不该出现在可移植备份的明文字段里。遇到这种条目必须
+// 拒绝，否则会把密文当 JWT 存进账号，所有上游请求 401、面板显示无套餐。
+func hasEncryptedCredential(item portableAccount) bool {
+	encrypted := func(v string) bool {
+		v = strings.TrimSpace(v)
+		return strings.HasPrefix(v, "enc:v1:") || strings.HasPrefix(v, "enc:v2:")
+	}
+	return encrypted(item.ZcodeJWT) || encrypted(item.AccessToken) ||
+		encrypted(item.ProjectToken) || encrypted(item.Provider)
 }
