@@ -278,6 +278,28 @@ func (s *Store) SetConcurrency(accountID string, n int) bool {
 	return ok
 }
 
+// SetLastActivationDate 记下某个账号最近一次激活上报成功的日期（YYYY-MM-DD）。
+//
+// 只写 Account.LastActivationDate 不够：它是 json:"-"（accounts.json 不落它），
+// 能跨重启的是 account_profiles.last_activation_date 列。不写列的话重启后字段
+// 回空，每个号都会重发一对 event/report（2027-01-01 生产 28 个号该列全空，
+// 每次部署重启都会把整池重报一遍）。
+func (s *Store) SetLastActivationDate(accountID, date string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, acc := range s.accounts {
+		if acc.ID != accountID {
+			continue
+		}
+		acc.LastActivationDate = date
+		if acc.Profile != nil {
+			_ = s.saveProfile(accountID, *acc.Profile, acc.Concurrency, date)
+		}
+		return true
+	}
+	return false
+}
+
 func osCategoryFor(platform string) string {
 	switch platform {
 	case "darwin", "macos":

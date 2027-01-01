@@ -160,7 +160,9 @@ func (s *Server) reportActivation(ctx context.Context, acc *Account) []string {
 		}
 	}
 	if len(warnings) == 0 {
-		s.store.UpdateAccount(acc.ID, func(a *Account) { a.LastActivationDate = today })
+		// 写内存 + account_profiles.last_activation_date：只改内存的话重启后回空，
+		// 整池会重发一对 event/report（见 SetLastActivationDate）。
+		s.store.SetLastActivationDate(acc.ID, today)
 		acc.LastActivationDate = today
 	}
 	return warnings
