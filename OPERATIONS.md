@@ -223,6 +223,20 @@ aws3 单号对照：改前 400 1210 → 改后 200 有 content。
 `contrib/claimer` 会跳过还没到点的账号；回执没带 `next_at` 才回落到固定 6 小时缓存。
 好处是省验证码——每解一次码都要开一次 Chromium。
 
+2027-01-01 两处对齐（对照 magpie 0.1.94 / gakiyukr 2.8.0-go / TriDefender 4.9.4 的领取代码）：
+
+- **`captcha.enabled=false` 不解码**：`claim_round.py` 的 `captcha_usable()` 见
+  `captcha.enabled is False` 就当「这次不要验证码」（字段缺省仍按要解）——Go 面板
+  路径 `claimjob.go` 本来就只看 `Enabled`，现在两条路一致（同行都是
+  `enabled !== false` 才解）。
+- **1004 未具资格短退避 1h → 20 分钟**，且 `--scan` 在领取时段内看到「退避到期的
+  待领项（retry_due>0）」也以退出码 2 触发一轮补检（此前只有「没见过的 planId」
+  才触发）。原来 21:03 拿到 1004 要等 22:03 整点轮，窗口就剩一轮。
+- 顺带修：`reportActivation` 的 `LastActivationDate` 之前只写内存（该字段
+  `json:"-"`、accounts.json 不落），`account_profiles.last_activation_date` 28 个
+  号全空 → 每次重启每个号都会重发一对 `event/report`。现在走
+  `Store.SetLastActivationDate` 写进 profile 列（`TestSetLastActivationDatePersists`）。
+
 ## 新号 Start Plan 发放（2026-12-14）
 
 新号的 8M Start Plan（5 天、GLM-5.4 3M/天 + Flash 5M/天）在
