@@ -286,7 +286,8 @@ def retry_until(cls, code, upstream_next, now, plan=None):
       1. 上游给了名额恢复时间（1005 常带 next_at）——永远听上游的；
       2. 窗口已经关了——长退避，等下一期，别拿验证码去撞死活动；
       3. 窗口快关了（< ZC_SHORT_WINDOW_HOURS，默认 12）——短退避
-         （3012→20 分钟、1004→1 小时），1118/1119 就是被 6 小时挡在窗口里的；
+        （3012→20 分钟、1004→20 分钟——同行都是 30 分钟一轮补检）,
+        1118/1119 就是被 6 小时挡在窗口里的；
       4. 其余按批次类型：BUILD 系（按日/按周重复开）用默认 6 小时，其它用短退避。
 
     判定用活动快照里的真实 endsAt，不靠 planId 命名猜——上游从 2026-11 起把
@@ -295,7 +296,7 @@ def retry_until(cls, code, upstream_next, now, plan=None):
     """
     if upstream_next:
         return int(upstream_next)
-    short = {3012: 20 * 60, 1004: 60 * 60}
+    short = {3012: 20 * 60, 1004: 20 * 60}
     left = hours_left(plan, now)
     if left is not None and left <= 0:
         return int(now + RETRY_SKIP_HOURS * 3600)
@@ -396,6 +397,20 @@ def api(method, path, body=None, timeout=60):
             return e.code, {"raw": raw[:200]}
     except Exception as e:
         return 0, {"error": str(e)}
+
+
+def captcha_usable(cap):
+    """这次领取用的验证码配置（sceneId/region/prefix）。
+
+    上游 configs.captcha.enabled=false 时不解码、也不带验证码头：同行
+    （magpie claimNeedsCaptcha / TriDefender requiresClaimCaptcha）都是
+    「enabled 不为 false 才解」，Go 面板路径（claimjob.go）也看 Enabled。
+    字段缺省时按「要解」处理。
+    """
+    cap = cap or {}
+    if cap.get("enabled") is False:
+        return {}
+    return cap
 
 
 def solve_captcha(scene, region, prefix, proxy=""):
@@ -763,7 +778,7 @@ def main():
     seen = load_seen()
     fresh = {}
     stats = {}  # planId → 本轮见到它的号数/可领/已领，告警里报真实覆盖面
-    todo, skipped = [], 0
+    todo, skipped, retry_due = [], 0, 0
     for a in accounts:
         aid, label = a.get("id"), a.get("label") or a.get("id")
         blocked_until = int(a.get("claimBlockedUntil") or 0)
@@ -775,7 +790,7 @@ def main():
         if st != 200:
             say(f"  {label}: 活动查询失败 HTTP {st} {str(snap)[:100]}")
             continue
-        cap = snap.get("captcha") or {}
+        cap = captcha_usable(snap.get("captcha"))
         for p in snap.get("plans") or []:
             plan_id = p.get("planId")
             if not plan_id:
@@ -806,6 +821,7 @@ def main():
                 if now < deadline:
                     skipped += 1
                     continue
+                retry_due += 1
             # 把 plan 原始对象一起带进待领清单：退避要按它的真实 endsAt 算
             todo.append((aid, label, plan_id, p.get("name"),
                          cap.get("sceneId"), cap.get("region"), cap.get("prefix"), p))
@@ -820,6 +836,13 @@ def main():
     if SCAN:
         if fresh and not SEED:
             say("  scan: 发现新批次 → 退出码 2，触发抢领轮")
+            return 2
+        # 退避到期的待领项（例如 1004 未具资格 20 分钟后退避到期）：领取时段内也当
+        # 「该跑一轮」的信号——同行（magpie RECHECK / gakiyukr 30 分钟补检）都是
+        # 30 分钟一轮；我们只有整点一轮的话，21:03 拿到 1004 要等到 22:03 才重试。
+        # 只在领取时段内这样触发：窗口外不为重试去解验证码（新批次 fresh 不受限）。
+        if retry_due and not DRY and in_claim_window():
+            say(f"  scan: {retry_due} 个退避到期的待领项（领取时段内）→ 退出码 2，触发抢领轮")
             return 2
         say("  scan: 无新批次")
         return 0
